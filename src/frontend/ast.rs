@@ -162,6 +162,8 @@ pub enum TriggerKind {
     Form,
     ErrorTrigger,
     ExecuteWorkflow,
+    /// AI chat trigger (`@n8n/n8n-nodes-langchain.chatTrigger`).
+    Chat,
     Other,
 }
 

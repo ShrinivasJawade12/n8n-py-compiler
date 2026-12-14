@@ -46,6 +46,7 @@ class NodeSpec:
     retry: dict[str, Any] = field(default_factory=lambda: {"enabled": False, "max_tries": 3, "wait_ms": 1000})
     credentials: list[str] = field(default_factory=list)
     position: tuple[float, float] = (0.0, 0.0)
+    params: Any = None  # the node's compiled PARAMS (used for AI sub-nodes)
 
 
 @dataclass
@@ -54,6 +55,8 @@ class Workflow:
     edges: list[tuple[str, int, str, int]]
     execution_order: str = "v1"
     meta: dict[str, Any] = field(default_factory=dict)
+    # AI sub-connections: parent id → kind (ai_languageModel, ai_tool, ...) → sub-node ids.
+    attachments: dict[str, dict[str, list[str]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.by_name = {n.name: n for n in self.nodes.values()}
@@ -249,6 +252,12 @@ class NodeContext:
 
     def new_item(self, json: dict[str, Any], parent: Optional[Item], binary: Optional[dict] = None) -> Item:
         return Item(json, binary if binary is not None else (parent.binary if parent else None), self.spec.name, parent)
+
+    def attached(self, kind: str, spec: Optional[NodeSpec] = None) -> list[NodeSpec]:
+        """Enabled AI sub-nodes connected to this node (or to `spec`) with `kind`."""
+        wf = self.ex.workflow
+        ids = wf.attachments.get((spec or self.spec).id, {}).get(kind, [])
+        return [wf.nodes[i] for i in ids if not wf.nodes[i].disabled]
 
     def credential(self, key: str) -> dict[str, str]:
         from .credentials import load

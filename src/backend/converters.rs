@@ -170,6 +170,109 @@ fn check_code(n: &IrNode) -> Result<(), String> {
     one_of(n, "mode", "runOnceForAllItems", &["runOnceForAllItems", "runOnceForEachItem"], "Code mode")
 }
 
+fn check_agent(n: &IrNode) -> Result<(), String> {
+    one_of(n, "agent", "toolsAgent", &["toolsAgent", "conversationalAgent", "openAiFunctionsAgent"], "AI Agent type")?;
+    one_of(n, "promptType", "auto", &["auto", "define", "guardrails"], "prompt source")
+}
+fn check_chain(n: &IrNode) -> Result<(), String> {
+    one_of(n, "promptType", "auto", &["auto", "define", "guardrails"], "prompt source")
+}
+fn check_openai(n: &IrNode) -> Result<(), String> {
+    one_of(n, "resource", "text", &["text"], "OpenAI resource")?;
+    one_of(n, "operation", "message", &["message"], "OpenAI operation")
+}
+/// Chat-model sub-nodes: the model must be explicit where n8n's default is not known here.
+/// Service nodes: n8n defaults by node version, and the operations the runtime implements.
+fn check_sheets(n: &IrNode) -> Result<(), String> {
+    if n.source.type_version < 4.0 {
+        return Err("Google Sheets versions before 4 (range-based API) are not supported".into());
+    }
+    one_of(n, "resource", "sheet", &["sheet"], "Google Sheets resource")?;
+    one_of(n, "operation", "read", &["read", "append", "update", "appendOrUpdate", "delete", "clear"], "Google Sheets operation")
+}
+fn check_drive(n: &IrNode) -> Result<(), String> {
+    if n.source.type_version < 3.0 {
+        return Err("Google Drive versions before 3 are not supported".into());
+    }
+    let res = const_str(n, "resource").unwrap_or("file");
+    match res {
+        "file" => one_of(
+            n,
+            "operation",
+            "upload",
+            &["upload", "createFromText", "download", "deleteFile", "copy", "move", "share"],
+            "Google Drive file operation",
+        ),
+        "folder" => one_of(n, "operation", "create", &["create"], "Google Drive folder operation"),
+        other => Err(format!("Google Drive resource '{other}' is not supported")),
+    }
+}
+fn check_gmail(n: &IrNode) -> Result<(), String> {
+    if n.source.type_version < 2.0 {
+        return Err("Gmail version 1 is not supported".into());
+    }
+    match const_str(n, "resource").unwrap_or("message") {
+        "message" => one_of(
+            n,
+            "operation",
+            "send",
+            &["send", "reply", "addLabels", "removeLabels", "markAsRead", "markAsUnread", "delete"],
+            "Gmail message operation",
+        ),
+        "thread" => one_of(n, "operation", "", &["addLabels", "removeLabels", "delete"], "Gmail thread operation"),
+        "label" => one_of(n, "operation", "create", &["create"], "Gmail label operation"),
+        other => Err(format!("Gmail resource '{other}' is not supported")),
+    }
+}
+fn check_telegram(n: &IrNode) -> Result<(), String> {
+    match const_str(n, "resource").unwrap_or("message") {
+        "message" => one_of(
+            n,
+            "operation",
+            "sendMessage",
+            &[
+                "sendMessage",
+                "sendPhoto",
+                "sendVideo",
+                "sendAudio",
+                "sendDocument",
+                "sendAnimation",
+                "sendSticker",
+                "sendChatAction",
+                "deleteMessage",
+                "editMessageText",
+            ],
+            "Telegram message operation",
+        ),
+        "file" => one_of(n, "operation", "get", &["get"], "Telegram file operation"),
+        "chat" => one_of(n, "operation", "get", &["get"], "Telegram chat operation"),
+        other => Err(format!("Telegram resource '{other}' is not supported")),
+    }
+}
+fn check_email(n: &IrNode) -> Result<(), String> {
+    one_of(n, "operation", "send", &["send"], "Send Email operation")
+}
+fn check_slack(n: &IrNode) -> Result<(), String> {
+    one_of(n, "resource", "message", &["message"], "Slack resource")?;
+    one_of(n, "operation", "post", &["post"], "Slack operation")?;
+    one_of(n, "messageType", "text", &["text"], "Slack message type")
+}
+fn check_model(n: &IrNode) -> Result<(), String> {
+    let short = n.source.n8n_type.rsplit('.').next().unwrap_or("");
+    let has_default = matches!(short, "lmChatOpenAi" | "lmChatGoogleGemini");
+    let p = if short == "lmChatGoogleGemini" { "modelName" } else { "model" };
+    if !has_default && n.param(p).is_none() {
+        return Err(format!("{short}: no model in the export (n8n's default for this version is not known to the compiler)"));
+    }
+    Ok(())
+}
+fn check_structured(n: &IrNode) -> Result<(), String> {
+    one_of(n, "schemaType", "fromJson", &["fromJson", "manual"], "output parser schema type")
+}
+fn check_extractor(n: &IrNode) -> Result<(), String> {
+    one_of(n, "schemaType", "fromAttributes", &["fromAttributes", "fromJson", "manual"], "schema type")
+}
+
 pub fn is_const(v: &IrValue) -> bool {
     match v {
         IrValue::Const { .. } => true,
@@ -244,6 +347,132 @@ pub static REGISTRY: &[Converter] = &[
     Converter { op: "flow.filter", versions: (2.0, 2.2), module: "flow", func: "filter_", packages: &[], extra: n_outputs, check: ok },
     Converter { op: "flow.wait", versions: (1.0, 1.1), module: "flow", func: "wait", packages: &[], extra: none, check: check_wait },
     Converter { op: "flow.noop", versions: (1.0, 1.0), module: "flow", func: "noop", packages: &[], extra: none, check: ok },
+    // ---- AI (generated code calls the provider's API at runtime) ----
+    Converter {
+        op: "trigger.chat",
+        versions: (1.0, 1.3),
+        module: "triggers",
+        func: "",
+        packages: &["fastapi", "uvicorn"],
+        extra: none,
+        check: ok,
+    },
+    Converter { op: "ai.agent", versions: (1.6, 2.2), module: "ai", func: "agent", packages: &["httpx"], extra: none, check: check_agent },
+    Converter {
+        op: "ai.chain_llm",
+        versions: (1.3, 1.7),
+        module: "ai",
+        func: "chain_llm",
+        packages: &["httpx"],
+        extra: none,
+        check: check_chain,
+    },
+    Converter {
+        op: "integration.google_sheets",
+        versions: (4.0, 4.7),
+        module: "services",
+        func: "google_sheets",
+        packages: &["httpx"],
+        extra: none,
+        check: check_sheets,
+    },
+    Converter {
+        op: "integration.google_drive",
+        versions: (3.0, 3.0),
+        module: "services",
+        func: "google_drive",
+        packages: &["httpx"],
+        extra: none,
+        check: check_drive,
+    },
+    Converter {
+        op: "integration.gmail",
+        versions: (2.0, 2.2),
+        module: "services",
+        func: "gmail",
+        packages: &["httpx"],
+        extra: none,
+        check: check_gmail,
+    },
+    Converter {
+        op: "integration.telegram",
+        versions: (1.0, 1.2),
+        module: "services",
+        func: "telegram",
+        packages: &["httpx"],
+        extra: none,
+        check: check_telegram,
+    },
+    Converter {
+        op: "integration.email_send",
+        versions: (1.0, 2.1),
+        module: "services",
+        func: "email_send",
+        packages: &[],
+        extra: none,
+        check: check_email,
+    },
+    Converter {
+        op: "integration.slack",
+        versions: (2.0, 2.3),
+        module: "services",
+        func: "slack",
+        packages: &["httpx"],
+        extra: none,
+        check: check_slack,
+    },
+    Converter {
+        op: "ai.openai",
+        versions: (1.0, 1.8),
+        module: "ai",
+        func: "openai",
+        packages: &["httpx"],
+        extra: none,
+        check: check_openai,
+    },
+    Converter {
+        op: "ai.information_extractor",
+        versions: (1.0, 1.2),
+        module: "ai",
+        func: "information_extractor",
+        packages: &["httpx"],
+        extra: none,
+        check: check_extractor,
+    },
+    Converter {
+        op: "ai.text_classifier",
+        versions: (1.0, 1.1),
+        module: "ai",
+        func: "text_classifier",
+        packages: &["httpx"],
+        extra: n_outputs,
+        check: ok,
+    },
+    Converter {
+        op: "ai.sentiment",
+        versions: (1.0, 1.1),
+        module: "ai",
+        func: "sentiment",
+        packages: &["httpx"],
+        extra: n_outputs,
+        check: ok,
+    },
+    Converter { op: "ai.model", versions: (1.0, 1.3), module: "ai", func: "", packages: &["httpx"], extra: none, check: check_model },
+    Converter { op: "ai.memory.buffer", versions: (1.0, 1.3), module: "ai", func: "", packages: &[], extra: none, check: ok },
+    Converter {
+        op: "ai.parser.structured",
+        versions: (1.0, 1.3),
+        module: "ai",
+        func: "",
+        packages: &[],
+        extra: none,
+        check: check_structured,
+    },
+    Converter { op: "ai.parser.item_list", versions: (1.0, 1.0), module: "ai", func: "", packages: &[], extra: none, check: ok },
+    Converter { op: "ai.parser.autofixing", versions: (1.0, 1.0), module: "ai", func: "", packages: &[], extra: none, check: ok },
+    Converter { op: "ai.tool.calculator", versions: (1.0, 1.0), module: "ai", func: "", packages: &[], extra: none, check: ok },
+    Converter { op: "ai.tool.think", versions: (1.0, 1.1), module: "ai", func: "", packages: &[], extra: none, check: ok },
+    Converter { op: "ai.tool.wikipedia", versions: (1.0, 1.0), module: "ai", func: "", packages: &["httpx"], extra: none, check: ok },
     Converter {
         op: "flow.stop_and_error",
         versions: (1.0, 1.0),

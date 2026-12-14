@@ -79,6 +79,13 @@ pub fn validate(ir: &IrWorkflow) -> Vec<Violation> {
             _ => out.push(v("V022", format!("edge {} → {} references a missing node", e.src, e.dst))),
         }
     }
+    for a in &ir.attachments {
+        match (ir.node(&a.src), ir.node(&a.dst)) {
+            (Some(s), Some(_)) if s.kind == NodeKind::Sub || s.kind == NodeKind::Unsupported => {}
+            (Some(_), Some(_)) => out.push(v("V042", format!("attachment source '{}' is not an AI sub-node", a.src))),
+            _ => out.push(v("V043", format!("attachment {} -> {} references a missing node", a.src, a.dst))),
+        }
+    }
     for t in &ir.triggers {
         match ir.node(&t.node) {
             Some(n) if n.kind == NodeKind::Trigger || n.kind == NodeKind::Unsupported => {}

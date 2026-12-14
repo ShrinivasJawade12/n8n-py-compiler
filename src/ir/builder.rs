@@ -142,7 +142,15 @@ pub fn build(fe: &FrontendOutput, source_text: &str) -> IrWorkflow {
         .collect();
     edges.sort();
     edges.dedup();
-    for c in wf.connections.iter().filter(|c| c.kind != "main") {
+    let mut attachments: Vec<IrAttachment> = vec![];
+    for c in wf.connections.iter().filter(|c| c.kind.starts_with("ai_")) {
+        if let (Some(src), Some(dst)) = (id_of.get(c.source.as_str()), id_of.get(c.target.as_str())) {
+            attachments.push(IrAttachment { kind: c.kind.clone(), src: src.clone(), dst: dst.clone(), index: c.target_input });
+        }
+    }
+    attachments.sort();
+    attachments.dedup();
+    for c in wf.connections.iter().filter(|c| c.kind != "main" && !c.kind.starts_with("ai_")) {
         diags.push(diag(
             Severity::Warning,
             "IR103",
@@ -173,6 +181,7 @@ pub fn build(fe: &FrontendOutput, source_text: &str) -> IrWorkflow {
         secrets,
         pin_data,
         diagnostics: diags,
+        attachments,
         shared_exprs: vec![],
         optimizations: vec![],
         requirements: vec![],
@@ -252,6 +261,9 @@ pub fn op_for(short: &str) -> Option<(NodeKind, &'static str)> {
         "slack" => (Integration, "integration.slack"),
         "emailSend" => (Integration, "integration.email_send"),
         "googleSheets" => (Integration, "integration.google_sheets"),
+        "googleDrive" => (Integration, "integration.google_drive"),
+        "gmail" => (Integration, "integration.gmail"),
+        "telegram" => (Integration, "integration.telegram"),
         _ => return None,
     })
 }
@@ -278,12 +290,55 @@ pub const KNOWN_OPS: &[&str] = &[
     "integration.slack",
     "integration.email_send",
     "integration.google_sheets",
+    "integration.google_drive",
+    "integration.gmail",
+    "integration.telegram",
+    "trigger.chat",
+    "ai.agent",
+    "ai.chain_llm",
+    "ai.openai",
+    "ai.information_extractor",
+    "ai.text_classifier",
+    "ai.sentiment",
+    "ai.model",
+    "ai.memory.buffer",
+    "ai.parser.structured",
+    "ai.parser.item_list",
+    "ai.parser.autofixing",
+    "ai.tool.calculator",
+    "ai.tool.think",
+    "ai.tool.wikipedia",
     "unsupported",
 ];
 
+/// Operation table for `@n8n/n8n-nodes-langchain` nodes.
+pub fn ai_op_for(short: &str) -> Option<(NodeKind, &'static str)> {
+    use NodeKind::*;
+    Some(match short {
+        "agent" => (Action, "ai.agent"),
+        "chainLlm" => (Action, "ai.chain_llm"),
+        "chatTrigger" => (Trigger, "trigger.chat"),
+        "openAi" => (Action, "ai.openai"),
+        "informationExtractor" => (Action, "ai.information_extractor"),
+        "textClassifier" => (Condition, "ai.text_classifier"),
+        "sentimentAnalysis" => (Condition, "ai.sentiment"),
+        s if s.starts_with("lmChat") => (Sub, "ai.model"),
+        "memoryBufferWindow" => (Sub, "ai.memory.buffer"),
+        "outputParserStructured" => (Sub, "ai.parser.structured"),
+        "outputParserItemList" => (Sub, "ai.parser.item_list"),
+        "outputParserAutofixing" => (Sub, "ai.parser.autofixing"),
+        "toolCalculator" => (Sub, "ai.tool.calculator"),
+        "toolThink" => (Sub, "ai.tool.think"),
+        "toolWikipedia" => (Sub, "ai.tool.wikipedia"),
+        _ => return None,
+    })
+}
+
 fn classify(n: &WorkflowNode) -> (NodeKind, String) {
     let known = catalog::lookup(&n.node_type).is_some();
-    match (known, op_for(n.short_type())) {
+    let is_ai = n.node_type.starts_with(catalog::AI_PACKAGE);
+    let op = if is_ai { ai_op_for(n.short_type()) } else { op_for(n.short_type()) };
+    match (known, op) {
         (true, Some((k, op))) => (k, op.to_string()),
         _ => (NodeKind::Unsupported, "unsupported".into()),
     }
@@ -302,7 +357,7 @@ fn port_count(n: &WorkflowNode, name: &str) -> Option<(usize, bool)> {
 
 fn input_count(n: &WorkflowNode, kind: NodeKind) -> usize {
     // Unsupported trigger types (e.g. telegramTrigger) still start executions: no inputs.
-    if kind == NodeKind::Trigger || crate::frontend::parser::trigger_kind(&n.node_type).is_some() {
+    if kind == NodeKind::Trigger || kind == NodeKind::Sub || crate::frontend::parser::trigger_kind(&n.node_type).is_some() {
         return 0;
     }
     match n.short_type() {
@@ -327,8 +382,40 @@ fn output_labels(n: &WorkflowNode) -> Vec<String> {
             }
         }
         "switch" => switch_outputs(n),
+        "textClassifier" if n.node_type.starts_with(catalog::AI_PACKAGE) => classifier_outputs(n),
+        "sentimentAnalysis" if n.node_type.starts_with(catalog::AI_PACKAGE) => sentiment_outputs(n),
         _ => v(&["main"]),
     }
+}
+
+/// Text Classifier: one output per category, plus "other" when the fallback is `other`.
+fn classifier_outputs(n: &WorkflowNode) -> Vec<String> {
+    let cats = match n.param("categories").and_then(|c| c.get("categories")) {
+        Some(ParamValue::List(xs)) => {
+            xs.iter().map(|c| c.get("category").and_then(|x| x.as_str()).unwrap_or("category").to_string()).collect()
+        }
+        _ => vec![],
+    };
+    let mut out: Vec<String> = cats;
+    if n.param("options").and_then(|o| o.get("fallback")).and_then(|f| f.as_str()) == Some("other") {
+        out.push("other".into());
+    }
+    if out.is_empty() {
+        out.push("main".into());
+    }
+    out.truncate(MAX_PORTS);
+    out
+}
+
+/// Sentiment Analysis: one output per category (default Positive, Neutral, Negative).
+fn sentiment_outputs(n: &WorkflowNode) -> Vec<String> {
+    let s = n.param("options").and_then(|o| o.get("categories")).and_then(|c| c.as_str()).unwrap_or("Positive, Neutral, Negative");
+    let mut out: Vec<String> = s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+    out.truncate(MAX_PORTS);
+    if out.is_empty() {
+        out.push("main".into());
+    }
+    out
 }
 
 fn switch_outputs(n: &WorkflowNode) -> Vec<String> {

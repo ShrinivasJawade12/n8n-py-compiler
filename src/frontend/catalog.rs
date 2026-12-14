@@ -42,15 +42,50 @@ pub static CATALOG: &[NodeSpec] = &[
     s("respondToWebhook", 1.0, 1.1, Support::Later),
     s("postgres", 1.0, 2.5, Support::Later),
     s("mySql", 1.0, 2.4, Support::Later),
-    s("slack", 1.0, 2.3, Support::Later),
-    s("emailSend", 1.0, 2.1, Support::Later),
-    s("googleSheets", 1.0, 4.5, Support::Later),
+    s("slack", 1.0, 2.3, Support::Planned),
+    s("emailSend", 1.0, 2.1, Support::Planned),
+    s("googleSheets", 1.0, 4.7, Support::Planned),
+    s("googleDrive", 1.0, 3.0, Support::Planned),
+    s("gmail", 1.0, 2.2, Support::Planned),
+    s("telegram", 1.0, 1.2, Support::Planned),
 ];
+
+/// AI nodes (`@n8n/n8n-nodes-langchain`). The generated program calls the model provider's
+/// API at runtime, exactly as the n8n workflow does; the compiler itself uses no AI.
+pub static AI_CATALOG: &[NodeSpec] = &[
+    s("agent", 1.6, 2.2, Support::Planned),
+    s("chainLlm", 1.3, 1.7, Support::Planned),
+    s("chatTrigger", 1.0, 1.3, Support::Planned),
+    s("openAi", 1.0, 1.8, Support::Planned),
+    s("informationExtractor", 1.0, 1.2, Support::Planned),
+    s("textClassifier", 1.0, 1.1, Support::Planned),
+    s("sentimentAnalysis", 1.0, 1.1, Support::Planned),
+    s("lmChatOpenAi", 1.0, 1.2, Support::Planned),
+    s("lmChatAzureOpenAi", 1.0, 1.0, Support::Planned),
+    s("lmChatOpenRouter", 1.0, 1.0, Support::Planned),
+    s("lmChatGroq", 1.0, 1.0, Support::Planned),
+    s("lmChatDeepSeek", 1.0, 1.0, Support::Planned),
+    s("lmChatMistralCloud", 1.0, 1.0, Support::Planned),
+    s("lmChatXAiGrok", 1.0, 1.0, Support::Planned),
+    s("lmChatOllama", 1.0, 1.0, Support::Planned),
+    s("lmChatAnthropic", 1.0, 1.3, Support::Planned),
+    s("lmChatGoogleGemini", 1.0, 1.0, Support::Planned),
+    s("memoryBufferWindow", 1.0, 1.3, Support::Planned),
+    s("outputParserStructured", 1.0, 1.3, Support::Planned),
+    s("outputParserItemList", 1.0, 1.0, Support::Planned),
+    s("outputParserAutofixing", 1.0, 1.0, Support::Planned),
+    s("toolCalculator", 1.0, 1.0, Support::Planned),
+    s("toolThink", 1.0, 1.1, Support::Planned),
+    s("toolWikipedia", 1.0, 1.0, Support::Planned),
+];
+
+pub const AI_PACKAGE: &str = "@n8n/n8n-nodes-langchain";
 
 pub fn lookup(node_type: &str) -> Option<&'static NodeSpec> {
     let (pkg, short) = node_type.rsplit_once('.').unwrap_or(("", node_type));
-    if !pkg.is_empty() && pkg != "n8n-nodes-base" {
-        return None;
+    match pkg {
+        "" | "n8n-nodes-base" => CATALOG.iter().find(|s| s.short_type == short),
+        AI_PACKAGE => AI_CATALOG.iter().find(|s| s.short_type == short),
+        _ => None,
     }
-    CATALOG.iter().find(|s| s.short_type == short)
 }

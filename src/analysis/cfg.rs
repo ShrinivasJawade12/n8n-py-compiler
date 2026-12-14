@@ -63,6 +63,15 @@ impl Cfg {
                 }
             }
         }
+        // Sub-nodes attached to reachable nodes (transitively: a tool's own model) are used.
+        loop {
+            let more: Vec<String> =
+                ir.attachments.iter().filter(|a| out.contains(&a.dst) && !out.contains(&a.src)).map(|a| a.src.clone()).collect();
+            if more.is_empty() {
+                break;
+            }
+            out.extend(more);
+        }
         out
     }
 

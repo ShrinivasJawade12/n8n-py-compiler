@@ -30,6 +30,28 @@ pub struct IrWorkflow {
     /// Minimal capability set the generated program needs (IR ≥ 1.2; filled by `prune_dependencies`).
     #[serde(default)]
     pub requirements: Vec<String>,
+    /// AI sub-connections: `src` (a sub-node) configures `dst` (IR >= 1.3).
+    #[serde(default)]
+    pub attachments: Vec<IrAttachment>,
+}
+
+impl IrWorkflow {
+    /// Sub-nodes attached to `dst` with connection `kind`, in slot order.
+    pub fn attached(&self, dst: &str, kind: &str) -> Vec<&IrAttachment> {
+        let mut v: Vec<&IrAttachment> = self.attachments.iter().filter(|a| a.dst == dst && a.kind == kind).collect();
+        v.sort_by_key(|a| a.index);
+        v
+    }
+}
+
+/// An AI sub-connection (`ai_languageModel`, `ai_tool`, `ai_memory`, `ai_outputParser`, ...).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct IrAttachment {
+    pub kind: String,
+    pub src: String,
+    pub dst: String,
+    /// Input slot on `dst` (e.g. the second model of a fallback pair).
+    pub index: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,6 +98,9 @@ pub enum NodeKind {
     Transform,
     Flow,
     Integration,
+    /// AI sub-node (model, memory, tool, output parser, ...): never executed in the main
+    /// flow; configures the node it is attached to (IR >= 1.3).
+    Sub,
     Unsupported,
 }
 

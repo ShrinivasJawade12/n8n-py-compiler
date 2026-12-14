@@ -1,7 +1,8 @@
 """Command-line entry point for the migrated n8n workflow.
 
     python main.py run [--trigger NODE_ID] [--input items.json]   run once, print the output
-    python main.py serve [--host 127.0.0.1] [--port 8000]          webhooks + schedules
+    python main.py serve [--host 127.0.0.1] [--port 8000]          webhooks, chat triggers, schedules
+                       chat trigger: POST /webhook/<node id>/chat  {"chatInput": "...", "sessionId": "..."}
 """
 from __future__ import annotations
 
@@ -23,6 +24,8 @@ log = logging.getLogger("n8n2py")
 def default_items(trigger: dict) -> list:
     if trigger["kind"] == "webhook":
         return [{"headers": {}, "params": {}, "query": {}, "body": {}}]
+    if trigger["kind"] == "chat":
+        return [{"sessionId": "cli", "action": "sendMessage", "chatInput": input("chat> ")}]
     if trigger["kind"] == "schedule":
         from runtime.nodes.triggers import schedule_items
 
@@ -45,7 +48,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    hooks = [dict(node=k, **v) for k, v in TRIGGERS.items() if v["kind"] == "webhook" and not v.get("disabled")]
+    hooks = [dict(node=k, **v) for k, v in TRIGGERS.items() if v["kind"] in ("webhook", "chat") and not v.get("disabled")]
     schedules = [(k, v) for k, v in TRIGGERS.items() if v["kind"] == "schedule" and not v.get("disabled")]
     if not hooks and not schedules:
         print("this workflow has no webhook or schedule trigger; use 'run'", file=sys.stderr)

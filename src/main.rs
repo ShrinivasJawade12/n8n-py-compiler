@@ -51,22 +51,53 @@ enum Cmd {
         #[arg(long = "skip-pass")]
         skip_pass: Vec<String>,
     },
-    /// Start the local web UI on 127.0.0.1
-    Ui,
+    /// Start the local web UI on 127.0.0.1 and open it in the browser
+    Ui {
+        /// Port to listen on (0 = any free port)
+        #[arg(long, default_value_t = 8642)]
+        port: u16,
+        /// Do not open a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let name = match cli.command.unwrap_or(Cmd::Ui) {
-        Cmd::Analyze { workflow, json } => return analyze(&workflow, json),
-        Cmd::Ir { workflow, out, no_opt, skip_pass } => return emit_ir(&workflow, out.as_deref(), no_opt, skip_pass),
+    match cli.command.unwrap_or(Cmd::Ui { port: 8642, no_browser: false }) {
+        Cmd::Analyze { workflow, json } => analyze(&workflow, json),
+        Cmd::Ir { workflow, out, no_opt, skip_pass } => emit_ir(&workflow, out.as_deref(), no_opt, skip_pass),
         Cmd::Compile { workflow, out, no_opt, skip_pass, no_validate, allow_stubs, max_repairs } => {
-            return compile(&workflow, &out, no_opt, skip_pass, no_validate, allow_stubs, max_repairs)
+            compile(&workflow, &out, no_opt, skip_pass, no_validate, allow_stubs, max_repairs)
         }
-        Cmd::Ui => "ui",
+        Cmd::Ui { port, no_browser } => ui(port, no_browser),
+    }
+}
+
+fn ui(port: u16, no_browser: bool) -> ExitCode {
+    let (listener, server) = match n8n2py::server::Server::bind(port).or_else(|_| n8n2py::server::Server::bind(0)) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("error: cannot listen on 127.0.0.1: {e}");
+            return ExitCode::from(1);
+        }
     };
-    eprintln!("n8n2py {}: '{name}' is not implemented yet (Phase 8).", n8n2py::VERSION);
-    ExitCode::from(2)
+    let url = format!("http://127.0.0.1:{}/", server.port());
+    println!("n8n2py {} UI: {url}  (Ctrl+C to stop)", n8n2py::VERSION);
+    if !no_browser {
+        #[cfg(windows)]
+        let r = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn();
+        #[cfg(target_os = "macos")]
+        let r = std::process::Command::new("open").arg(&url).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let r = std::process::Command::new("xdg-open").arg(&url).spawn();
+        if r.is_err() {
+            println!("open {url} in your browser");
+        }
+    }
+    // Job folders live under the OS temp directory (n8n2py-ui-<pid>).
+    server.serve(&listener);
+    ExitCode::SUCCESS
 }
 
 fn analyze(path: &str, json: bool) -> ExitCode {

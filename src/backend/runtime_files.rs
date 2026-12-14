@@ -30,6 +30,8 @@ const CORE: &[(&str, &str)] = &[
 const FLOW: &[(&str, &str)] = &[rt!("nodes/flow.py"), rt!("nodes/conditions.py")];
 const DATA: &[(&str, &str)] = &[rt!("nodes/data.py")];
 const HTTP: &[(&str, &str)] = &[rt!("nodes/http.py")];
+const AI: &[(&str, &str)] = &[rt!("nodes/ai.py")];
+const SERVICES: &[(&str, &str)] = &[rt!("nodes/services.py")];
 const SCHEDULE: &[(&str, &str)] = &[rt!("scheduler.py")];
 const WEBHOOK: &[(&str, &str)] = &[rt!("webhook_server.py")];
 
@@ -48,10 +50,16 @@ pub fn add(files: &mut BTreeMap<String, String>, modules: &BTreeSet<&str>, trigg
     if modules.contains("http") {
         sets.push(HTTP);
     }
+    if modules.contains("ai") {
+        sets.push(AI);
+    }
+    if modules.contains("services") {
+        sets.push(SERVICES);
+    }
     if triggers.iter().any(|t| t.kind == TriggerKind::Schedule) {
         sets.push(SCHEDULE);
     }
-    if triggers.iter().any(|t| t.kind == TriggerKind::Webhook) {
+    if triggers.iter().any(|t| matches!(t.kind, TriggerKind::Webhook | TriggerKind::Chat)) {
         sets.push(WEBHOOK);
     }
     for set in sets {

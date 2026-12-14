@@ -120,7 +120,12 @@ fn ai_subconnections_without_type_are_not_main_edges() {
     .to_string();
     let (ir, _) = ir::compile_to_ir(&s).unwrap();
     assert!(ir.edges.is_empty());
-    assert!(ir.diagnostics.iter().any(|d| d.code == "IR103"));
+    // Since IR 1.3 AI sub-connections are kept as attachments (sub-node configures its parent).
+    assert_eq!(ir.attachments.len(), 1);
+    assert_eq!(
+        (ir.attachments[0].kind.as_str(), ir.attachments[0].src.as_str(), ir.attachments[0].dst.as_str()),
+        ("ai_tool", "tool", "agent")
+    );
 }
 
 #[test]

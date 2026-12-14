@@ -52,12 +52,30 @@ pub enum PipelineError {
 }
 
 /// Compile to IR and generate the project files (in memory).
+/// Progress callback: `(stage, message)`. Stages: parse, ir, optimize, analysis, codegen,
+/// write, security, validate, repair, done.
+pub type Progress<'a> = &'a (dyn Fn(&str, &str) + Sync);
+
+fn silent(_: &str, _: &str) {}
+
 pub fn compile(src: &str, opts: &CompileOptions) -> Result<(IrWorkflow, Generated, Vec<optimize::PassRecord>, Vec<Value>), PipelineError> {
+    compile_with(src, opts, &silent)
+}
+
+pub fn compile_with(
+    src: &str,
+    opts: &CompileOptions,
+    p: Progress,
+) -> Result<(IrWorkflow, Generated, Vec<optimize::PassRecord>, Vec<Value>), PipelineError> {
+    p("parse", "parsing the workflow and its expressions; building the IR");
     let (mut ir, violations) = ir::compile_to_ir(src).map_err(|e| PipelineError::Parse(e.to_string()))?;
     if !violations.is_empty() {
         return Err(PipelineError::InvalidIr(format!("{violations:?}")));
     }
+    p("ir", &format!("IR {} valid: {} nodes, {} edges", ir.ir_version, ir.nodes.len(), ir.edges.len()));
+    p("optimize", if opts.opt.enabled { "running optimization passes" } else { "optimizations disabled" });
     let passes = optimize::optimize(&mut ir, &opts.opt);
+    p("analysis", "control-flow, data-flow, type and dependency analysis");
     let analysis = analysis::run(&ir);
     let diags: Vec<Value> = ir
         .diagnostics
@@ -65,16 +83,22 @@ pub fn compile(src: &str, opts: &CompileOptions) -> Result<(IrWorkflow, Generate
         .map(|d| serde_json::to_value(d).unwrap_or_default())
         .chain(analysis.diagnostics().iter().map(|d| serde_json::to_value(d).unwrap_or_default()))
         .collect();
+    p("codegen", "generating the Python project");
     let generated = backend::generate(&ir, &opts.backend);
+    p("codegen", &format!("{} files, {} node(s) blocked", generated.files.len(), generated.blocking().len()));
     Ok((ir, generated, passes, diags))
 }
 
 /// Full pipeline writing to `out`. `out` must not exist, be empty, or be a previous n8n2py output.
 pub fn compile_to_dir(src: &str, out: &Path, opts: &CompileOptions) -> Result<Outcome, PipelineError> {
+    compile_to_dir_with(src, out, opts, &silent)
+}
+
+pub fn compile_to_dir_with(src: &str, out: &Path, opts: &CompileOptions, p: Progress) -> Result<Outcome, PipelineError> {
     let mut opts = opts.clone();
     let mut history: Vec<crate::repair::Attempt> = vec![];
     loop {
-        let (ir, generated, passes, diags, checks, blocked) = build_once(src, out, &opts)?;
+        let (ir, generated, passes, diags, checks, blocked) = build_once(src, out, &opts, p)?;
         let status = status_of(&generated, &checks, blocked, opts.validate, error_count(&diags));
         if let Some(last) = history.last_mut() {
             last.resolved = Some(status != MigrationStatus::Failed);
@@ -85,6 +109,7 @@ pub fn compile_to_dir(src: &str, out: &Path, opts: &CompileOptions) -> Result<Ou
             None
         };
         if let Some((next_opts, attempt)) = retry {
+            p("repair", &format!("attempt {}: {} ({})", attempt.attempt, attempt.rule, attempt.change));
             history.push(attempt);
             opts = next_opts;
             // Everything in `out` was written by the attempt just made (prepare_dir checked it).
@@ -94,18 +119,22 @@ pub fn compile_to_dir(src: &str, out: &Path, opts: &CompileOptions) -> Result<Ou
         let mut report = report(&ir, &generated, &passes, &diags, &checks, status, &opts, source_node_count(src));
         report["correction_history"] = serde_json::to_value(&history).unwrap_or_default();
         std::fs::write(out.join("migration_report.json"), serde_json::to_string_pretty(&report).unwrap_or_default() + "\n")?;
+        p("done", &serde_json::to_value(status).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default());
         return Ok(Outcome { ir, generated, status, report });
     }
 }
 
 type Built = (IrWorkflow, Generated, Vec<optimize::PassRecord>, Vec<Value>, Vec<Check>, bool);
 
-fn build_once(src: &str, out: &Path, opts: &CompileOptions) -> Result<Built, PipelineError> {
-    let (ir, generated, passes, diags) = compile(src, opts)?;
+fn build_once(src: &str, out: &Path, opts: &CompileOptions, p: Progress) -> Result<Built, PipelineError> {
+    let (ir, generated, passes, diags) = compile_with(src, opts, p)?;
     prepare_dir(out)?;
     let blocked = !generated.blocking().is_empty();
     let mut checks: Vec<Check> = vec![];
-    if !blocked {
+    if blocked {
+        p("codegen", "unsupported nodes: no project generated (allow stubs to generate one)");
+    } else {
+        p("write", &format!("writing {} files", generated.files.len()));
         for (rel, content) in &generated.files {
             let p = out.join(rel);
             if let Some(parent) = p.parent() {
@@ -113,11 +142,12 @@ fn build_once(src: &str, out: &Path, opts: &CompileOptions) -> Result<Built, Pip
             }
             std::fs::write(&p, content)?;
         }
+        p("security", "scanning generated files for credentials");
         checks.push(validate::secrets::scan(src, &generated.files));
         if opts.validate {
             validate::format(out);
             let pkgs: Vec<&str> = generated.packages.iter().copied().collect();
-            checks.extend(validate::validate(out, &pkgs));
+            checks.extend(validate::validate_with(out, &pkgs, p));
         }
     }
     Ok((ir, generated, passes, diags, checks, blocked))

@@ -18,9 +18,12 @@ fn fixtures_are_consistent_n8n_exports() {
         assert_eq!(names.len(), nodes.len(), "duplicate names in {path:?}");
         for (src, outs) in wf["connections"].as_object().unwrap() {
             assert!(names.contains(src.as_str()));
-            for branch in outs["main"].as_array().unwrap() {
-                for c in branch.as_array().unwrap() {
-                    assert!(names.contains(c["node"].as_str().unwrap()));
+            // `main` and AI sub-connections (`ai_languageModel`, `ai_tool`, ...).
+            for (_, kind) in outs.as_object().unwrap() {
+                for branch in kind.as_array().unwrap() {
+                    for c in branch.as_array().unwrap() {
+                        assert!(names.contains(c["node"].as_str().unwrap()));
+                    }
                 }
             }
         }

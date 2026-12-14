@@ -37,6 +37,21 @@ pub fn analyze(wf: &Workflow, syms: &SymbolTable, diags: &mut Vec<Diagnostic>) {
             }
         }
     }
+    // AI sub-nodes (models, tools, memory...) attached to reachable nodes are in use.
+    loop {
+        let more: Vec<NodeIndex> = wf
+            .connections
+            .iter()
+            .filter(|c| c.kind.starts_with("ai_"))
+            .filter_map(|c| Some((*idx.get(c.source.as_str())?, *idx.get(c.target.as_str())?)))
+            .filter(|(s, d)| reachable.contains(d) && !reachable.contains(s))
+            .map(|(s, _)| s)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        reachable.extend(more);
+    }
     for n in &wf.nodes {
         if n.disabled {
             diags.push(Diagnostic::new(Severity::Info, "I018", "node is disabled (data passes through)").node(&n.name));

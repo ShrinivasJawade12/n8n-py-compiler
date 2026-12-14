@@ -885,6 +885,68 @@ Design: `docs/decisions/ADR-011-validation-sandbox-repair.md`.
 **Not done in Phase 7:** comparison against a real n8n execution (needs a running n8n and
 API access). It remains listed under `not_verified` in every report.
 
-**Next (Phase 8):** FastAPI-free local UI served by the Rust exe (`n8n2py ui`): upload,
-structure preview, compatibility report, live stage progress, code preview, test results,
-downloads.
+**Next (Phase 8):** local UI served by the Rust exe.
+
+
+## Addendum: Phase 8 — local web UI (2026-12-14)
+
+Design: `docs/decisions/ADR-012-local-ui.md`.
+
+```powershell
+n8n2py.exe            # same as: n8n2py.exe ui  (opens http://127.0.0.1:8642/)
+n8n2py.exe ui --port 9000 --no-browser
+```
+
+What the page does, top to bottom:
+1. **Workflow** – drop or choose an exported n8n `.json`.
+2. **Structure and compatibility** – graph (from the export's node positions, coloured by
+   status), node table (type, version, IR operation, status, problems), diagnostics.
+3. **Migrate** – options: optimizations, validation, allow stubs, repair attempts.
+4. **Progress** – each compiler stage lights up as it runs; a timed event log.
+5. **Validation and tests** – every check (secret scan, syntax, lint, imports, tests,
+   sandbox), repair attempts, the "not verified" list, downloads (ZIP, report).
+6. **Generated code** – file list and code preview.
+
+Why no FastAPI/React: the UI is part of the single Rust exe; no Python or Node is needed to
+run it (Python is still used only to validate generated projects).
+
+Pipeline change: `pipeline::compile_to_dir_with` and `validate::validate_with` take a
+progress callback; the CLI uses the silent versions.
+
+| Measure | Result |
+|---|---|
+| Rust tests | 107 passing (+3 server integration tests over real TCP, +2 unit) |
+| Browser check | uploaded the loop/Code/Merge sample in the built-in browser: all stages, SUCCESS, 6 checks passed, 37 files browsable |
+| ZIP | opened by Python's `zipfile` with no CRC errors |
+
+**Next (Phase 9):** packaging — release build settings, single-exe smoke test on a clean
+folder, version info.
+
+
+## Addendum: AI nodes and second prior-art search (2026-12-14)
+
+The user asked to cover "everything n8n can do", including API and agentic-AI workflows.
+Measured on 600 real n8n templates, AI nodes were the largest blocker (AI Agent in 214,
+Chat Trigger in 84, LLM Chain in 53, OpenAI in 60).
+
+- **AI support** (design: `docs/decisions/ADR-013-ai-nodes.md`): Chat Trigger, AI Agent with
+  tool calling and memory, Basic LLM Chain, OpenAI message, Information Extractor, Text
+  Classifier, Sentiment Analysis; models from OpenAI, Azure, OpenRouter, Groq, DeepSeek,
+  Mistral, xAI, Ollama, Anthropic, Gemini; Simple Memory; Structured / Item List /
+  Auto-fixing parsers; Calculator, Think, Wikipedia tools. The compiler stays deterministic;
+  the generated code calls the provider API, as n8n does.
+- **IR 1.3**: `attachments` for AI sub-connections; node kind `sub`.
+- **Second prior-art search**: `docs/reviews/2026-12-14-more-prior-art.md`.
+
+| Measure | Before | After |
+|---|---|---|
+| 600 real templates fully convertible | 7 | 12 |
+| AI Agent / Chat Trigger / LLM Chain in the top blockers | yes | no |
+| Python runtime tests | 29 | 41 (+12 AI protocol tests) |
+| Rust tests | 107 | 107 (2 updated for IR 1.3) |
+| Our + c4snipes workflows | 25 success, 1 unverified, 3 blocked | same, plus the new AI sample (unverified: model output needed) |
+
+**Remaining top blockers** (templates affected): Google Sheets 102, Google Drive 69,
+Aggregate 65, Telegram 64, Gmail 62, untranslatable expressions 59, Extract from File 50,
+Execute Workflow Trigger 67, Form Trigger 43, RAG nodes (loaders, splitters, embeddings,
+vector stores) 40+, Respond to Webhook 58, HTML 26, Limit 23.

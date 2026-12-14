@@ -72,7 +72,12 @@ fn import_name(pkg: &str) -> &str {
 }
 
 pub fn validate(dir: &Path, packages: &[&str]) -> Vec<Check> {
+    validate_with(dir, packages, &|_, _| {})
+}
+
+pub fn validate_with(dir: &Path, packages: &[&str], p: crate::pipeline::Progress) -> Vec<Check> {
     let mut out = vec![];
+    p("validate", "creating the sandbox");
     let Some((py, version)) = find_python() else {
         let why = "no Python ≥ 3.10 found (set N8N2PY_PYTHON); generated code was not executed";
         for n in ["python_syntax", "imports", "tests"] {
@@ -91,6 +96,7 @@ pub fn validate(dir: &Path, packages: &[&str]) -> Vec<Check> {
         }
     };
     let mut limited = false;
+    p("validate", "checking Python syntax");
     // 1. Syntax of every generated file (parsed, never executed).
     let mut c = sb.python(&py);
     c.args(["-c", SYNTAX_CHECK]);
@@ -108,6 +114,7 @@ pub fn validate(dir: &Path, packages: &[&str]) -> Vec<Check> {
             missing.push(*p);
         }
     }
+    p("validate", "linting (undefined names, invalid code)");
     // 3. Lint for definite errors (undefined names, syntax-level issues) when ruff exists.
     let mut c = sb.tool("ruff");
     c.args(["check", "--quiet", "--no-cache", "--select", "F821,F822,F823,E9,F63,F7", "."]);
@@ -120,6 +127,7 @@ pub fn validate(dir: &Path, packages: &[&str]) -> Vec<Check> {
         Err(_) => out.push(check("lint", CheckStatus::Unverified, "ruff not available")),
     }
     let missing_runtime: Vec<&str> = missing.iter().copied().filter(|p| *p != "pytest").collect();
+    p("validate", "importing the generated project");
     // 4. Import the whole workflow (all node modules and the runtime).
     if !missing_runtime.is_empty() {
         out.push(check("imports", CheckStatus::Unverified, format!("packages not installed for {py}: {}", missing_runtime.join(", "))));
@@ -134,6 +142,7 @@ pub fn validate(dir: &Path, packages: &[&str]) -> Vec<Check> {
             Err(e) => out.push(check("imports", CheckStatus::Unverified, e.to_string())),
         }
     }
+    p("validate", "running generated tests in the sandbox");
     // 5. Generated tests.
     if !missing.is_empty() {
         out.push(check("tests", CheckStatus::Unverified, format!("packages not installed for {py}: {}", missing.join(", "))));

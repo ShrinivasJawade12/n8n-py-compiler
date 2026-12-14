@@ -39,6 +39,27 @@ def build_app(workflow: Workflow, hooks: list[dict[str, Any]], make_execution: C
 
         return handler
 
+    def make_chat_handler(h: dict[str, Any]) -> Callable[[Request], Any]:
+        # Chat Trigger: POST {"chatInput": ..., "sessionId": ...}; replies with the last node's output.
+        async def handler(request: Request) -> Any:
+            try:
+                body: Any = await request.json()
+            except ValueError:
+                return JSONResponse({"message": "expected a JSON body with chatInput and sessionId"}, status_code=400)
+            item = {"sessionId": body.get("sessionId") or "default", "action": body.get("action") or "sendMessage",
+                    "chatInput": body.get("chatInput", "")}
+            ex = make_execution() if make_execution else Execution(workflow, mode="webhook")
+            result = await ex.run(h["node"], [item])
+            if result.error:
+                return JSONResponse({"message": "Error in workflow"}, status_code=500)
+            data = result.last_items()
+            return JSONResponse(data[0]["json"] if data else {})
+
+        return handler
+
     for h in hooks:
-        app.add_api_route("/webhook/" + h["path"].lstrip("/"), make_handler(h), methods=[h["method"]])
+        if h.get("kind") == "chat":
+            app.add_api_route(f"/webhook/{h['node']}/chat", make_chat_handler(h), methods=["POST"])
+        else:
+            app.add_api_route("/webhook/" + h["path"].lstrip("/"), make_handler(h), methods=[h["method"]])
     return app

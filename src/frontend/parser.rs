@@ -63,6 +63,7 @@ pub fn trigger_kind(node_type: &str) -> Option<TriggerKind> {
         "formTrigger" => TriggerKind::Form,
         "errorTrigger" => TriggerKind::ErrorTrigger,
         "executeWorkflowTrigger" => TriggerKind::ExecuteWorkflow,
+        "chatTrigger" => TriggerKind::Chat,
         s if s.ends_with("Trigger") => TriggerKind::Other,
         _ => return None,
     })

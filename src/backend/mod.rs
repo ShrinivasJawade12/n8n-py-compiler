@@ -82,6 +82,17 @@ pub fn credential_fields(cred_type: &str) -> &'static [&'static str] {
         "httpHeaderAuth" | "httpQueryAuth" => &["NAME", "VALUE"],
         "httpBasicAuth" => &["USER", "PASSWORD"],
         "httpBearerAuth" => &["TOKEN"],
+        "openAiApi" | "openRouterApi" | "groqApi" | "deepSeekApi" | "mistralCloudApi" | "xAiApi" | "anthropicApi" | "googlePalmApi" => {
+            &["APIKEY"]
+        }
+        "azureOpenAiApi" => &["APIKEY", "RESOURCENAME", "APIVERSION"],
+        "ollamaApi" => &["BASEURL"],
+        "googleSheetsOAuth2Api" | "googleDriveOAuth2Api" | "gmailOAuth2" | "googleOAuth2Api" => {
+            &["ACCESSTOKEN", "CLIENTID", "CLIENTSECRET", "REFRESHTOKEN"]
+        }
+        "googleApi" | "slackApi" | "slackOAuth2Api" => &["ACCESSTOKEN"],
+        "telegramApi" => &["ACCESSTOKEN", "BASEURL"],
+        "smtp" => &["HOST", "PORT", "USER", "PASSWORD", "SECURE"],
         _ => &["VALUE"],
     }
 }
@@ -189,7 +200,12 @@ fn emit_node(
                 used.insert(c.module);
             }
             packages.extend(c.packages.iter().copied());
-            let body = if n.kind == NodeKind::Trigger {
+            let body = if n.kind == NodeKind::Sub {
+                vec![Stmt::Raise(py::call(
+                    name("RuntimeError"),
+                    vec![py::s("AI sub-node: configures the node it is connected to and is never run on its own")],
+                ))]
+            } else if n.kind == NodeKind::Trigger {
                 vec![
                     Stmt::Comment("Triggers start executions; the engine emits their items directly.".into()),
                     Stmt::Return(name("inputs")),
@@ -274,7 +290,7 @@ fn node_module(
         st.push(Stmt::FromImport("runtime.params".into(), pnames));
     }
     if let Some(c) = conv {
-        if !c.module.is_empty() && n.kind != NodeKind::Trigger {
+        if !c.module.is_empty() && n.kind != NodeKind::Trigger && n.kind != NodeKind::Sub {
             st.push(Stmt::FromImport("runtime.nodes".into(), vec![c.module.into()]));
         }
     }
@@ -329,6 +345,7 @@ fn trigger_entry(n: &IrNode, kind: TriggerKind) -> Py {
         TriggerKind::Manual => "manual",
         TriggerKind::Webhook => "webhook",
         TriggerKind::Schedule => "schedule",
+        TriggerKind::Chat => "chat",
         _ => "other",
     };
     let mut kv = vec![(py::s("kind"), py::s(kind_s)), (py::s("disabled"), Py::Bool(n.flags.disabled))];
@@ -409,6 +426,7 @@ fn graph_module(ir: &IrWorkflow, nodes: &[NodeReport]) -> String {
                 ),
                 kw("credentials", Py::List(n.credentials.iter().map(|c| py::s(c)).collect())),
                 kw("position", Py::Tuple(vec![py::num(n.source.position.0), py::num(n.source.position.1)])),
+                kw("params", py::attr(name(&module_name(&n.id)), "PARAMS")),
             ],
         );
         entries.push((py::s(&n.id), spec));
@@ -435,6 +453,7 @@ fn graph_module(ir: &IrWorkflow, nodes: &[NodeReport]) -> String {
             vec![name("NODES"), name("EDGES")],
             vec![
                 ("execution_order".into(), py::s(&enum_str(&ir.settings.execution_order))),
+                ("attachments".into(), attachments_py(ir)),
                 (
                     "meta".into(),
                     Py::Dict(vec![
@@ -447,6 +466,31 @@ fn graph_module(ir: &IrWorkflow, nodes: &[NodeReport]) -> String {
         ),
     ));
     py::module(&st) + "\n"
+}
+
+/// `{parent: {kind: [sub-node ids in slot order]}}`.
+fn attachments_py(ir: &IrWorkflow) -> Py {
+    type Slots<'a> = BTreeMap<&'a str, Vec<(usize, &'a str)>>;
+    let mut m: BTreeMap<&str, Slots> = BTreeMap::new();
+    for a in &ir.attachments {
+        if ir.node(&a.src).is_some() && ir.node(&a.dst).is_some() {
+            m.entry(&a.dst).or_default().entry(&a.kind).or_default().push((a.index, &a.src));
+        }
+    }
+    Py::Dict(
+        m.into_iter()
+            .map(|(dst, kinds)| {
+                let inner = kinds
+                    .into_iter()
+                    .map(|(k, mut v)| {
+                        v.sort();
+                        (py::s(k), Py::List(v.into_iter().map(|(_, s)| py::s(s)).collect()))
+                    })
+                    .collect();
+                (py::s(dst), Py::Dict(inner))
+            })
+            .collect(),
+    )
 }
 
 fn env_keys(ir: &IrWorkflow) -> Vec<String> {
@@ -500,6 +544,15 @@ fn add_project_files(ir: &IrWorkflow, g: &mut Generated) {
     f.insert(".gitignore".into(), ".env\ncredentials.json\n__pycache__/\n*.pyc\n.venv/\n".into());
 }
 
+const SERVICE_OPS: &[&str] = &[
+    "integration.google_sheets",
+    "integration.google_drive",
+    "integration.gmail",
+    "integration.telegram",
+    "integration.email_send",
+    "integration.slack",
+];
+
 fn test_fixtures(ir: &IrWorkflow, env_keys: &[String]) -> Value {
     let mut triggers = serde_json::Map::new();
     let synthetic: Vec<Value> =
@@ -510,6 +563,7 @@ fn test_fixtures(ir: &IrWorkflow, env_keys: &[String]) -> Value {
             _ => match t.kind {
                 TriggerKind::Webhook => json!([{"headers": {}, "params": {}, "query": {}, "body": {}}]),
                 TriggerKind::Schedule => json!([{"timestamp": "2024-01-15T12:00:00.000+00:00", "Timezone": "UTC"}]),
+                TriggerKind::Chat => json!([{"sessionId": "n8n2py-test-session", "action": "sendMessage", "chatInput": "Hello"}]),
                 _ => json!([{}]),
             },
         };
@@ -526,6 +580,34 @@ fn test_fixtures(ir: &IrWorkflow, env_keys: &[String]) -> Value {
             None => json!({}),
         };
         http.insert(n.id.clone(), body);
+    }
+    // AI nodes: no recorded model responses exist, so tests use a placeholder reply that every
+    // provider adapter can read. It exercises the wiring, not the model's behaviour.
+    const AI_REPLY: &str = "n8n2py placeholder model reply";
+    for n in ir.nodes.iter().filter(|n| n.op.starts_with("ai.") && n.kind != NodeKind::Sub) {
+        if !ir.pin_data.contains_key(&n.id) {
+            unpinned.push(json!(n.id));
+        }
+    }
+    // Service APIs: recorded data is node output, not the provider's API response, so a
+    // service call cannot be replayed; tests stop there and report it as unverified.
+    for n in ir.nodes.iter().filter(|n| n.op.starts_with("integration.") && SERVICE_OPS.contains(&n.op.as_str())) {
+        unpinned.push(json!(n.id));
+        http.insert(n.id.clone(), json!({}));
+    }
+    for n in ir.nodes.iter().filter(|n| n.op == "ai.model") {
+        http.insert(
+            n.id.clone(),
+            json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": AI_REPLY}, "finish_reason": "stop"}],
+                   "content": [{"type": "text", "text": AI_REPLY}],
+                   "candidates": [{"content": {"role": "model", "parts": [{"text": AI_REPLY}]}}]}),
+        );
+    }
+    for n in ir.nodes.iter().filter(|n| n.op == "ai.openai") {
+        http.insert(
+            n.id.clone(),
+            json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": AI_REPLY}, "finish_reason": "stop"}]}),
+        );
     }
     let env: serde_json::Map<String, Value> = env_keys.iter().map(|k| (k.clone(), json!("test-value"))).collect();
     let branch_cases = crate::validate::branches::cases(ir);

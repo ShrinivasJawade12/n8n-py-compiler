@@ -65,7 +65,7 @@ def test_trigger_runs_end_to_end(trigger, monkeypatch):
         reached.add(WORKFLOW.by_name[result.error.node].id)
     unpinned = [n for n in FIXTURES["http_unpinned"] if n in reached]
     if result.error is not None and unpinned:
-        pytest.skip(f"cannot verify past HTTP node(s) {unpinned} without a recorded response "
+        pytest.skip(f"cannot verify past HTTP or AI node(s) {unpinned} without a recorded response "
                     f"(pin their output data in n8n and recompile): {result.error}")
     if result.error is not None and trigger in FIXTURES.get("synthetic_triggers", []):
         err = result.error.error

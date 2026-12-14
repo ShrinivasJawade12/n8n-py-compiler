@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>n8n2py — n8n to Python compiler</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --ink: #1d2330; --muted: #5f6b7a; --line: #dfe3e8;
+    --accent: #2f5bd3; --ok: #1f7a45; --warn: #9a6200; --bad: #b3261e; --info: #3d5a80;
+    --ok-bg: #e5f4ea; --warn-bg: #fff4dc; --bad-bg: #fde7e6; --info-bg: #e8eef7;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; color: var(--ink);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171c; --panel: #1c2027; --ink: #e6e9ee; --muted: #9aa4b2; --line: #2e343d; --accent: #7aa2ff;
+      --ok: #6fcf97; --warn: #f2c14e; --bad: #ff8a80; --info: #9db7e0;
+      --ok-bg: #18302a; --warn-bg: #3a2f12; --bad-bg: #3b1c1b; --info-bg: #1f2a3a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); }
+  header { padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; align-items: baseline; gap: 12px; }
+  header h1 { font-size: 17px; margin: 0; }
+  header span { color: var(--muted); }
+  main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 60px; display: grid; gap: 16px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; }
+  section h2 { font-size: 14px; margin: 0 0 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .row { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; }
+  #drop { border: 2px dashed var(--line); border-radius: 8px; padding: 26px; text-align: center; color: var(--muted); cursor: pointer; }
+  #drop.over { border-color: var(--accent); color: var(--accent); }
+  button { font: inherit; padding: 8px 16px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+  button.secondary { background: transparent; color: var(--accent); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  label { display: inline-flex; gap: 6px; align-items: center; color: var(--ink); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .s-converted, .s-passed, .s-success, .s-done { background: var(--ok-bg); color: var(--ok); }
+  .s-partial, .s-unverified, .s-stub, .s-skipped, .s-warning { background: var(--warn-bg); color: var(--warn); }
+  .s-unsupported, .s-failed, .s-blocked, .s-error { background: var(--bad-bg); color: var(--bad); }
+  .s-running, .s-info, .s-pending { background: var(--info-bg); color: var(--info); }
+  .muted { color: var(--muted); }
+  .grid2 { display: grid; grid-template-columns: 260px 1fr; gap: 12px; min-height: 380px; }
+  #files { border: 1px solid var(--line); border-radius: 6px; overflow: auto; max-height: 520px; padding: 4px 0; }
+  #files div { padding: 3px 10px; cursor: pointer; font-family: ui-monospace, Consolas, monospace; font-size: 12px; white-space: nowrap; }
+  #files div:hover, #files div.sel { background: var(--info-bg); }
+  pre { margin: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 12px; overflow: auto;
+        max-height: 520px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; line-height: 1.45; }
+  #graph { width: 100%; height: 340px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+  #graph text { font-size: 11px; fill: var(--ink); }
+  .stages { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .stage { padding: 4px 10px; border-radius: 12px; font-size: 12px; border: 1px solid var(--line); color: var(--muted); }
+  .stage.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .stage.done { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+  #log { max-height: 220px; }
+  .hidden { display: none; }
+  .err { color: var(--bad); }
+  ul.plain { margin: 4px 0 0; padding-left: 18px; }
+</style>
+</head>
+<body>
+<header><h1>n8n2py</h1><span>Deterministic n8n → Python workflow compiler</span><span id="ver" class="muted"></span></header>
+<main>
+  <section>
+    <h2>1 · Workflow</h2>
+    <div id="drop">Drop an exported n8n workflow (.json) here, or click to choose a file
+      <input id="file" type="file" accept=".json,application/json" class="hidden"></div>
+    <p id="loadErr" class="err hidden"></p>
+  </section>
+
+  <section id="secPreview" class="hidden">
+    <h2>2 · Structure and compatibility</h2>
+    <div class="row" id="summary"></div>
+    <svg id="graph" role="img" aria-label="Workflow graph"></svg>
+    <table style="margin-top:12px"><thead><tr><th>Node</th><th>n8n type</th><th>Version</th><th>Compiles to</th><th>Status</th><th>Problems</th></tr></thead>
+      <tbody id="nodes"></tbody></table>
+    <div id="diags"></div>
+  </section>
+
+  <section id="secRun" class="hidden">
+    <h2>3 · Migrate</h2>
+    <div class="row">
+      <label><input type="checkbox" id="optOpt" checked> Optimizations</label>
+      <label><input type="checkbox" id="optVal" checked> Validate (sandboxed tests)</label>
+      <label><input type="checkbox" id="optStubs"> Allow stubs for unsupported nodes</label>
+      <label>Repair attempts <select id="optRep"><option>0</option><option>1</option><option selected>2</option><option>3</option></select></label>
+      <button id="go">Start migration</button>
+    </div>
+  </section>
+
+  <section id="secProgress" class="hidden">
+    <h2>4 · Progress</h2>
+    <div class="stages" id="stages"></div>
+    <div class="row" style="margin-bottom:10px"><span>Result:</span><span id="result" class="badge s-running">running</span><span id="elapsed" class="muted"></span></div>
+    <pre id="log"></pre>
+  </section>
+
+  <section id="secResults" class="hidden">
+    <h2>5 · Validation and tests</h2>
+    <table><thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody id="checks"></tbody></table>
+    <div id="repairs"></div>
+    <div id="unverified"></div>
+    <div class="row" style="margin-top:14px">
+      <button id="dlZip">Download Python project (.zip)</button>
+      <button id="dlReport" class="secondary">Download migration report</button>
+    </div>
+  </section>
+
+  <section id="secCode" class="hidden">
+    <h2>6 · Generated code</h2>
+    <div class="grid2"><div id="files"></div><pre id="code" class="muted">Select a file</pre></div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const STAGES = ["parse", "ir", "optimize", "analysis", "codegen", "write", "security", "validate", "repair", "done"];
+let workflowText = null, job = null, timer = null;
+
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) { if (k === "class") e.className = v; else e.setAttribute(k, v); }
+  for (const k of kids) e.append(k instanceof Node ? k : document.createTextNode(String(k ?? "")));
+  return e;
+}
+const badge = (s) => el("span", { class: "badge s-" + String(s).toLowerCase() }, String(s).toLowerCase());
+function show(id) { $(id).classList.remove("hidden"); }
+
+fetch("/api/health").then(r => r.json()).then(h => $("ver").textContent = "v" + h.version).catch(() => {});
+
+const drop = $("drop");
+drop.addEventListener("click", () => $("file").click());
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); if (e.dataTransfer.files[0]) load(e.dataTransfer.files[0]); });
+$("file").addEventListener("change", (e) => { if (e.target.files[0]) load(e.target.files[0]); });
+
+async function load(file) {
+  $("loadErr").classList.add("hidden");
+  const text = await file.text();
+  let wf;
+  try { wf = JSON.parse(text); } catch (e) { return fail("Not valid JSON: " + e.message); }
+  workflowText = text;
+  drop.textContent = file.name + " — click or drop to choose another file";
+  const r = await fetch("/api/analyze", { method: "POST", headers: { "Content-Type": "application/json" }, body: text });
+  const a = await r.json();
+  if (a.error) return fail(a.error);
+  renderPreview(a, wf);
+}
+function fail(msg) { const p = $("loadErr"); p.textContent = msg; p.classList.remove("hidden"); }
+
+function renderPreview(a, wf) {
+  show("secPreview"); show("secRun");
+  const counts = {};
+  for (const n of a.nodes) counts[n.status] = (counts[n.status] || 0) + 1;
+  const s = $("summary"); s.replaceChildren(el("strong", {}, a.name || "(unnamed workflow)"), el("span", { class: "muted" }, a.nodes.length + " nodes, " + a.edges.length + " connections"));
+  for (const [k, v] of Object.entries(counts)) s.append(el("span", {}, badge(k), " " + v));
+  if (a.blocked) s.append(el("span", { class: "err" }, a.blocked + " unsupported node(s) block migration unless stubs are allowed"));
+  const tb = $("nodes"); tb.replaceChildren();
+  for (const n of a.nodes) {
+    const probs = el("ul", { class: "plain" }); for (const p of n.problems) probs.append(el("li", {}, p));
+    tb.append(el("tr", {}, el("td", {}, n.name), el("td", { class: "muted" }, n.type), el("td", {}, n.version), el("td", {}, n.op), el("td", {}, badge(n.status)), el("td", {}, n.problems.length ? probs : "")));
+  }
+  const d = $("diags"); d.replaceChildren();
+  const important = (a.diagnostics || []).filter(x => x.severity !== "info");
+  if (important.length) {
+    const ul = el("ul", { class: "plain" });
+    for (const x of important) ul.append(el("li", {}, badge(x.severity), " ", x.code + " " + (x.node ? "[" + x.node + "] " : "") + x.message));
+    d.append(el("h2", { style: "margin-top:14px" }, "Diagnostics"), ul);
+  }
+  drawGraph(a, wf);
+}
+
+function drawGraph(a, wf) {
+  const svg = $("graph"); svg.replaceChildren();
+  const NS = "http://www.w3.org/2000/svg";
+  const byName = {}; for (const n of (wf.nodes || [])) byName[n.name] = n;
+  const status = {}; const nameOf = {};
+  for (const n of a.nodes) { status[n.id] = n.status; nameOf[n.id] = n.name; }
+  const pos = {};
+  a.nodes.forEach((n, i) => {
+    const p = byName[n.name] && Array.isArray(byName[n.name].position) ? byName[n.name].position : [i * 220, 0];
+    pos[n.id] = { x: p[0], y: p[1] };
+  });
+  const xs = Object.values(pos).map(p => p.x), ys = Object.values(pos).map(p => p.y);
+  if (!xs.length) return;
+  const minX = Math.min(...xs) - 40, minY = Math.min(...ys) - 60, w = Math.max(...xs) - minX + 200, h = Math.max(...ys) - minY + 100;
+  svg.setAttribute("viewBox", `${minX} ${minY} ${w} ${h}`);
+  const css = getComputedStyle(document.documentElement);
+  const col = { converted: css.getPropertyValue("--ok"), partial: css.getPropertyValue("--warn"), stub: css.getPropertyValue("--warn"), unsupported: css.getPropertyValue("--bad") };
+  const NW = 150, NH = 40;
+  for (const [src, , dst] of a.edges) {
+    if (!pos[src] || !pos[dst]) continue;
+    const x1 = pos[src].x + NW, y1 = pos[src].y + NH / 2, x2 = pos[dst].x, y2 = pos[dst].y + NH / 2, mx = (x1 + x2) / 2;
+    const p = document.createElementNS(NS, "path");
+    p.setAttribute("d", `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`);
+    p.setAttribute("fill", "none"); p.setAttribute("stroke", css.getPropertyValue("--muted")); p.setAttribute("stroke-width", "1.5");
+    svg.append(p);
+  }
+  for (const id of Object.keys(pos)) {
+    const g = document.createElementNS(NS, "g");
+    const r = document.createElementNS(NS, "rect");
+    r.setAttribute("x", pos[id].x); r.setAttribute("y", pos[id].y); r.setAttribute("width", NW); r.setAttribute("height", NH); r.setAttribute("rx", 6);
+    r.setAttribute("fill", css.getPropertyValue("--panel")); r.setAttribute("stroke", col[status[id]] || css.getPropertyValue("--muted")); r.setAttribute("stroke-width", "2");
+    const t = document.createElementNS(NS, "text");
+    t.setAttribute("x", pos[id].x + 8); t.setAttribute("y", pos[id].y + NH / 2 + 4);
+    const label = nameOf[id]; t.textContent = label.length > 22 ? label.slice(0, 21) + "…" : label;
+    const title = document.createElementNS(NS, "title"); title.textContent = label + " — " + status[id];
+    g.append(r, t, title); svg.append(g);
+  }
+}
+
+$("go").addEventListener("click", async () => {
+  if (!workflowText) return;
+  $("go").disabled = true;
+  for (const s of ["secResults", "secCode"]) $(s).classList.add("hidden");
+  show("secProgress");
+  $("log").textContent = ""; $("result").className = "badge s-running"; $("result").textContent = "running";
+  const q = new URLSearchParams({ opt: $("optOpt").checked ? 1 : 0, validate: $("optVal").checked ? 1 : 0, stubs: $("optStubs").checked ? 1 : 0, repairs: $("optRep").value });
+  const r = await fetch("/api/jobs?" + q, { method: "POST", headers: { "Content-Type": "application/json" }, body: workflowText });
+  const j = await r.json();
+  if (j.error) { $("go").disabled = false; return fail(j.error); }
+  job = j.id; poll();
+});
+
+async function poll() {
+  clearTimeout(timer);
+  const j = await (await fetch("/api/jobs/" + job)).json();
+  const seen = new Set(j.events.map(e => e.stage));
+  const last = j.events.length ? j.events[j.events.length - 1].stage : null;
+  $("stages").replaceChildren(...STAGES.filter(s => s !== "repair" || seen.has("repair")).map(s =>
+    el("span", { class: "stage" + (s === last && j.state === "running" ? " active" : seen.has(s) ? " done" : "") }, s)));
+  $("log").textContent = j.events.map(e => `${String(e.ms).padStart(6)} ms  ${e.stage.padEnd(9)} ${e.message}`).join("\n");
+  $("log").scrollTop = 1e9;
+  if (j.events.length) $("elapsed").textContent = j.events[j.events.length - 1].ms + " ms";
+  if (j.state === "running") { timer = setTimeout(poll, 400); return; }
+  $("go").disabled = false;
+  const st = j.state === "error" ? "error" : j.status;
+  $("result").className = "badge s-" + st; $("result").textContent = st;
+  if (j.error) $("log").textContent += "\nerror: " + j.error;
+  if (j.report) renderResults(j);
+}
+
+function renderResults(j) {
+  show("secResults");
+  const tb = $("checks"); tb.replaceChildren();
+  for (const c of (j.report.validation || [])) {
+    const detail = el("pre", { style: "max-height:160px;padding:6px" }, c.detail || "");
+    tb.append(el("tr", {}, el("td", {}, c.name), el("td", {}, badge(c.status)), el("td", {}, (c.detail || "").includes("\n") ? detail : c.detail || "")));
+  }
+  if (!(j.report.validation || []).length) tb.append(el("tr", {}, el("td", { colspan: 3, class: "muted" }, "No checks ran (the project was not generated, or validation was turned off).")));
+  const rep = $("repairs"); rep.replaceChildren();
+  const hist = j.report.correction_history || [];
+  if (hist.length) {
+    const ul = el("ul", { class: "plain" });
+    for (const a of hist) ul.append(el("li", {}, `#${a.attempt} ${a.rule}: ${a.change} — `, badge(a.resolved ? "passed" : "failed"), " ", "triggered by " + a.trigger));
+    rep.append(el("h2", { style: "margin-top:14px" }, "Repair attempts"), ul);
+  }
+  const nv = $("unverified"); nv.replaceChildren();
+  const notes = j.report.not_verified || [];
+  if (notes.length) {
+    const ul = el("ul", { class: "plain" }); for (const n of notes) ul.append(el("li", { class: "muted" }, n));
+    nv.append(el("h2", { style: "margin-top:14px" }, "Not verified"), ul);
+  }
+  $("dlZip").disabled = !j.files || j.state !== "done";
+  $("dlZip").onclick = () => location.assign("/api/jobs/" + job + "/zip");
+  $("dlReport").onclick = () => location.assign("/api/jobs/" + job + "/report");
+  if (j.files) loadFiles();
+}
+
+async function loadFiles() {
+  show("secCode");
+  const files = await (await fetch("/api/jobs/" + job + "/files")).json();
+  const box = $("files"); box.replaceChildren();
+  for (const f of files) {
+    const d = el("div", { title: f }, f);
+    d.addEventListener("click", async () => {
+      for (const x of box.children) x.classList.remove("sel");
+      d.classList.add("sel");
+      const r = await fetch("/api/jobs/" + job + "/file?path=" + encodeURIComponent(f));
+      $("code").textContent = await r.text(); $("code").classList.remove("muted");
+    });
+    box.append(d);
+  }
+  const first = [...box.children].find(d => d.textContent === "workflow/graph.py") || box.firstChild;
+  if (first) first.click();
+}
+</script>
+</body>
+</html>
