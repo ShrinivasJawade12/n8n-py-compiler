@@ -1,0 +1,22 @@
+[package]
+name = "n8n2py"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic n8n workflow -> Python project compiler (no AI)"
+
+[[bin]]
+name = "n8n2py"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+petgraph = "0.6"
+anyhow = "1"
+thiserror = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

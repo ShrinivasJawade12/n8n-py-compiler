@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+build/
+dist/
+out/
+web/node_modules/
+web/dist/
+.env
+target/
+*.egg-info/

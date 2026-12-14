@@ -1,0 +1,174 @@
+"""Flow-control nodes: IF, Switch, Filter, Merge, Loop Over Items, Wait, No Operation."""
+from __future__ import annotations
+
+import datetime as _dt
+from typing import Any
+
+from ..engine import NodeContext
+from ..items import Item
+from ..jsvalues import U, JSError, Unsupported, to_num, to_str, truthy
+from .conditions import filter_matches, legacy_if_matches
+
+Outputs = list[list[Item]]
+
+
+def _pass(ctx: NodeContext, it: Item) -> Item:
+    return ctx.new_item(it.json, it)
+
+
+async def if_(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
+    true_items: list[Item] = []
+    false_items: list[Item] = []
+    for i, it in enumerate(inputs[0]):
+        if version >= 2:
+            ok = filter_matches(ctx, params.get("conditions"), it, i, params.get("options") or {})
+        else:
+            ok = legacy_if_matches(ctx, params, it, i)
+        (true_items if ok else false_items).append(_pass(ctx, it))
+    return [true_items, false_items]
+
+
+async def filter_(ctx: NodeContext, inputs: Outputs, params: dict, version: float, n_outputs: int) -> Outputs:
+    kept: list[Item] = []
+    dropped: list[Item] = []
+    for i, it in enumerate(inputs[0]):
+        ok = filter_matches(ctx, params.get("conditions"), it, i, params.get("options") or {})
+        (kept if ok else dropped).append(_pass(ctx, it))
+    return [kept, dropped][:n_outputs] if n_outputs > 1 else [kept]
+
+
+async def switch(ctx: NodeContext, inputs: Outputs, params: dict, version: float, n_outputs: int) -> Outputs:
+    outs: Outputs = [[] for _ in range(n_outputs)]
+    mode = ctx.param(params, "mode", default="rules")
+    for i, it in enumerate(inputs[0]):
+        if mode == "expression":
+            idx = ctx.param(params, "output", it, i)
+            n = to_num(idx)
+            if not (isinstance(n, int) or (isinstance(n, float) and n.is_integer())) or not 0 <= n < n_outputs:
+                raise JSError(f"The output {to_str(idx)} is not allowed. It has to be between 0 and {n_outputs - 1}!")
+            outs[int(n)].append(_pass(ctx, it))
+            continue
+        opts = params.get("options") or {}
+        all_matching = truthy(ctx.resolve(opts.get("allMatchingOutputs", False), it, i))
+        fallback = ctx.resolve(opts.get("fallbackOutput", "none"), it, i)
+        rules = (params.get("rules") or {}).get("values") or []
+        matched = False
+        for r_i, rule in enumerate(rules):
+            if filter_matches(ctx, rule.get("conditions"), it, i, opts):
+                outs[r_i].append(_pass(ctx, it))
+                matched = True
+                if not all_matching:
+                    break
+        if not matched:
+            if fallback == "extra":
+                outs[len(rules)].append(_pass(ctx, it))
+            elif fallback not in ("none", None, U):
+                k = int(to_num(fallback))
+                if 0 <= k < n_outputs:
+                    outs[k].append(_pass(ctx, it))
+    return outs
+
+
+async def merge(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
+    mode = ctx.param(params, "mode", default="append")
+    ins = inputs + [[]] * max(0, 2 - len(inputs))
+    if mode == "append":
+        return [[_pass(ctx, it) for items in ins for it in items]]
+    if version < 3 and mode == "passThrough":
+        out = ctx.param(params, "output", default="input1")
+        src = ins[0] if out == "input1" else ins[1]
+        return [[_pass(ctx, it) for it in src]]
+    if mode == "chooseBranch":
+        which = ctx.param(params, "chooseBranchMode", default="waitForAll")
+        if which != "waitForAll":
+            raise Unsupported(f"Merge chooseBranchMode '{which}'")
+        out = ctx.param(params, "output", default="specifiedInput")
+        if out == "empty":
+            return [[ctx.new_item({}, None)]]
+        k = int(to_num(ctx.param(params, "useDataOfInput", default=1))) - 1
+        return [[_pass(ctx, it) for it in ins[k]]]
+    if mode == "combine" or mode == "combineByPosition" or mode == "combineByFields":
+        by = mode if mode != "combine" else ctx.param(params, "combineBy", default="combineByFields")
+        if by == "combineByPosition":
+            n = max(len(ins[0]), len(ins[1]))
+            inc = (params.get("options") or {}).get("includeUnpaired", False)
+            n = n if truthy(ctx.resolve(inc)) else min(len(ins[0]), len(ins[1]))
+            out = []
+            for k in range(n):
+                a = ins[0][k] if k < len(ins[0]) else None
+                b = ins[1][k] if k < len(ins[1]) else None
+                out.append(ctx.new_item({**(a.json if a else {}), **(b.json if b else {})}, a or b))
+            return [out]
+        if by == "combineAll":
+            return [[ctx.new_item({**a.json, **b.json}, a) for a in ins[0] for b in ins[1]]]
+        if by == "combineByFields":
+            fields = _match_fields(ctx, params)
+            join = ctx.param(params, "joinMode", default="keepMatches")
+            out_from = ctx.param(params, "outputDataFrom", default="both")
+            if join != "keepMatches" or out_from != "both":
+                raise Unsupported(f"Merge joinMode '{join}' / outputDataFrom '{out_from}'")
+            out = []
+            for a in ins[0]:
+                for b in ins[1]:
+                    if all(a.json.get(f1, U) == b.json.get(f2, U) and a.json.get(f1, U) is not U for f1, f2 in fields):
+                        out.append(ctx.new_item({**a.json, **b.json}, a))
+            return [out]
+    raise Unsupported(f"Merge mode '{mode}' (version {version})")
+
+
+def _match_fields(ctx: NodeContext, params: dict) -> list[tuple[str, str]]:
+    adv = ctx.param(params, "advanced", default=False)
+    if not truthy(adv):
+        s = ctx.param(params, "fieldsToMatchString", default="")
+        names = [x.strip() for x in to_str(s).split(",") if x.strip()]
+        return [(n, n) for n in names]
+    rows = (params.get("mergeByFields") or {}).get("values") or []
+    return [(to_str(ctx.resolve(r.get("field1"))), to_str(ctx.resolve(r.get("field2")))) for r in rows]
+
+
+async def loop(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
+    """Loop Over Items (Split in Batches v3): outputs [done, loop]."""
+    st = ctx.state
+    size = int(to_num(ctx.param(params, "batchSize", default=1)))
+    if size < 1:
+        raise JSError("Batch size must be at least 1")
+    reset = truthy(ctx.param(params, "options.reset", default=False))
+    if not st.get("active") or reset:
+        st.update(active=True, remaining=list(inputs[0]), processed=[])
+    else:
+        st["processed"].extend(inputs[0])
+    if st["remaining"]:
+        batch, st["remaining"] = st["remaining"][:size], st["remaining"][size:]
+        return [[], [_pass(ctx, it) for it in batch]]
+    done = [_pass(ctx, it) for it in st["processed"]]
+    st.clear()
+    return [done, []]
+
+
+async def wait(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
+    resume = ctx.param(params, "resume", default="timeInterval")
+    if resume == "timeInterval":
+        amount = to_num(ctx.param(params, "amount", default=1))
+        unit = ctx.param(params, "unit", default="hours")
+        mult = {"seconds": 1, "minutes": 60, "hours": 3600, "days": 86400}.get(unit)
+        if mult is None:
+            raise Unsupported(f"Wait unit '{unit}'")
+        await ctx.ex.sleep(max(0.0, float(amount) * mult))
+    elif resume == "specificTime":
+        when = ctx.param(params, "dateTime")
+        target = _dt.datetime.fromisoformat(to_str(when).replace("Z", "+00:00"))
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=_dt.timezone.utc)
+        delay = (target - ctx.ex.now()).total_seconds()
+        await ctx.ex.sleep(max(0.0, delay))
+    else:
+        raise Unsupported(f"Wait resume mode '{resume}' (needs an external resume event)")
+    return [[_pass(ctx, it) for it in inputs[0]]]
+
+
+async def noop(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
+    return [[_pass(ctx, it) for it in inputs[0]]]
+
+
+def _unused(*_: Any) -> None:
+    return None
