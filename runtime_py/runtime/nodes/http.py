@@ -75,7 +75,8 @@ async def request(ctx: NodeContext, inputs: Outputs, params: dict, version: floa
             if truthy(ctx.param(params, "sendQuery", it, i, False)):
                 if ctx.param(params, "specifyQuery", it, i, "keypair") != "keypair":
                     raise Unsupported("HTTP Request query as JSON")
-                query += _pairs(ctx, params, "queryParameters", it, i)
+                query += _query_params(_pairs(ctx, params, "queryParameters", it, i), version,
+                                       ctx.resolve(opts.get("queryParameterArrays", U), it, i))
             if truthy(ctx.param(params, "sendHeaders", it, i, False)):
                 if ctx.param(params, "specifyHeaders", it, i, "keypair") != "keypair":
                     raise Unsupported("HTTP Request headers as JSON")
@@ -101,6 +102,7 @@ async def request(ctx: NodeContext, inputs: Outputs, params: dict, version: floa
             timeout = ctx.resolve(opts.get("timeout", U), it, i)
             resp = await client.request(method, url, params=query or None, headers=headers, auth=auth,
                                         timeout=(to_num(timeout) / 1000) if timeout is not U else 300.0, **kwargs)
+            _check_redirect(resp, headers, auth, version, truthy(ctx.resolve(opts.get("sendCredentialsOnCrossOriginRedirect", False), it, i)))
             never_error = truthy(ctx.resolve(((opts.get("response") or {}).get("response") or {}).get("neverError", False), it, i))
             if resp.status_code >= 400 and not never_error:
                 raise HttpError(resp.status_code, resp.text[:2000])
@@ -118,6 +120,54 @@ async def request(ctx: NodeContext, inputs: Outputs, params: dict, version: floa
             else:
                 out.append(ctx.new_item({"data": data}, it))
     return [out]
+
+
+def _query_params(pairs: list[tuple[str, str]], version: float, array_format: Any) -> list[tuple[str, str]]:
+    """Repeated query parameter names: before 4.3 the last value wins; from 4.3 they form an
+    array, serialised with "Array Format in Query Parameters" (n8n GenericFunctions.ts)."""
+    names = [n for n, _ in pairs]
+    if len(set(names)) == len(names):
+        return pairs
+    if version < 4.3:
+        last = dict(pairs)
+        seen: list[str] = []
+        for n in names:
+            if n not in seen:
+                seen.append(n)
+        return [(n, last[n]) for n in seen]
+    if array_format is U or array_format in (None, ""):
+        raise Unsupported("HTTP Request 4.3+ repeated query parameter names without an explicit 'Array Format in Query Parameters'")
+    grouped: dict[str, list[str]] = {}
+    for n, v in pairs:
+        grouped.setdefault(n, []).append(v)
+    out: list[tuple[str, str]] = []
+    for n, vals in grouped.items():
+        if len(vals) == 1:
+            out.append((n, vals[0]))
+        elif array_format == "repeat":
+            out += [(n, v) for v in vals]
+        elif array_format == "brackets":
+            out += [(f"{n}[]", v) for v in vals]
+        elif array_format == "indices":
+            out += [(f"{n}[{k}]", v) for k, v in enumerate(vals)]
+        else:
+            raise Unsupported(f"query array format '{array_format}'")
+    return out
+
+
+def _check_redirect(resp: httpx.Response, headers: dict, auth: Any, version: float, send_creds: bool) -> None:
+    """httpx drops the Authorization header on a redirect to another origin. That is n8n's
+    behaviour from 4.4 by default; before 4.4 (or with the option on) n8n forwards credentials.
+    Rather than silently differ, refuse when it matters."""
+    if not resp.history or not (auth is not None or any(k.lower() == "authorization" for k in headers)):
+        return
+    if not (version < 4.4 or send_creds):
+        return
+    first = resp.history[0].request.url
+    for r in [*resp.history[1:], resp]:
+        if (r.request.url.scheme, r.request.url.host, r.request.url.port) != (first.scheme, first.host, first.port):
+            raise Unsupported("redirect to another origin with credentials (n8n forwards them for HTTP Request < 4.4 "
+                              "or when 'Send Credentials on Cross-Origin Redirect' is on)")
 
 
 def _body_pairs(ctx: NodeContext, params: dict, it: Item, i: int) -> list[tuple[str, Any]]:

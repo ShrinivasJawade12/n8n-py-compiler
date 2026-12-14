@@ -950,3 +950,23 @@ Chat Trigger in 84, LLM Chain in 53, OpenAI in 60).
 Aggregate 65, Telegram 64, Gmail 62, untranslatable expressions 59, Extract from File 50,
 Execute Workflow Trigger 67, Form Trigger 43, RAG nodes (loaders, splitters, embeddings,
 vector stores) 40+, Respond to Webhook 58, HTML 26, Limit 23.
+
+
+## Addendum: service APIs and the self-update loop (2026-12-14)
+
+Design: `docs/decisions/ADR-014-service-apis-and-self-update.md`.
+
+- **Service APIs** (`runtime/nodes/services.py`): Google Sheets, Google Drive, Gmail,
+  Telegram, Send Email (SMTP), Slack, calling each service's REST API directly.
+- **Self-update for coding agents**: `n8n2py coverage`, `tools/n8n_sync.py`,
+  `docs/n8n_sync/GAPS.md`, and `AGENTS.md` / `CLAUDE.md` with the step-by-step loop.
+
+| Measure | Before | After |
+|---|---|---|
+| 600 real templates fully convertible | 12 | 28 |
+| Python runtime tests | 41 | 54 (+13 service-API tests) |
+| Our + c4snipes workflows | 25 success, 2 unverified, 3 blocked | 25 success, 3 unverified, 2 blocked (Slack workflow now compiles; unverified because it calls Slack) |
+
+First sync against n8n 2.50.11: 573 node types; n8n2py converts 45; 17 supported types have
+newer versions in n8n (HTTP Request 4.3–4.5, Webhook 2.2–2.3, IF/Filter 2.3–2.4, Set 3.5,
+Switch 3.3–3.5, Merge 3.2–3.3, AI Agent 3.0–3.1, OpenAI 2.x, Slack 2.4–2.7, and others).

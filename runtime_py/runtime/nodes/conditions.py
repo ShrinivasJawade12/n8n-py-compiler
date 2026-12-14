@@ -46,6 +46,7 @@ def _coerce(v: Any, typ: str, strict: bool, side: str) -> Any:
                 return True
             if s in ("false", "0", "no"):
                 return False
+            return truthy(v)  # n8n: loose validation falls back to Boolean(value)
         raise ConditionTypeError(f"Wrong type: '{to_str(v)}' is a {type_name(v)} but was expecting a boolean [condition {side}]")
     if typ == "dateTime":
         if isinstance(v, DateTime):
@@ -100,7 +101,17 @@ def type_name(v: Any) -> str:
 _UNARY = {"exists", "notExists", "empty", "notEmpty", "true", "false"}
 
 
-def evaluate(left: Any, right: Any, typ: str, op: str, case_sensitive: bool, strict: bool) -> bool:
+def _empty_number(v: Any, version: int) -> Any:
+    """Filter version 3+ (IF 2.3, Filter 2.3, Switch 3.4): an empty string or array given to a
+    number comparison is an empty value (null), not 0."""
+    if version >= 3 and ((isinstance(v, str) and v.strip() == "") or (isinstance(v, list) and not v)):
+        return None
+    return v
+
+
+def evaluate(left: Any, right: Any, typ: str, op: str, case_sensitive: bool, strict: bool, version: int = 1) -> bool:
+    if typ == "number":
+        left, right = _empty_number(left, version), _empty_number(right, version)
     if op == "exists":
         return left is not None and left is not U
     if op == "notExists":
@@ -113,14 +124,29 @@ def evaluate(left: Any, right: Any, typ: str, op: str, case_sensitive: bool, str
     if op in ("true", "false") and typ == "boolean":
         return lv is (op == "true")
     r = right if op in ("lengthEquals", "lengthNotEquals", "lengthGt", "lengthLt", "lengthGte", "lengthLte", "contains", "notContains") and typ in ("array", "object") else _coerce(right, typ, strict, "right")
-    if typ == "string" and not case_sensitive and isinstance(lv, str) and isinstance(r, str):
-        lv, r = lv.lower(), r.lower()
-    if lv is None or lv is U:
-        if op in ("notEquals", "notContains", "notStartsWith", "notEndsWith", "notRegex"):
-            return True
+    is_regex = op in ("regex", "notRegex")
+    if typ == "string" and not case_sensitive:
+        # n8n lowercases the left operand, and the right one unless it is a regex pattern.
+        # Filter version 4+ (IF 2.4, Filter 2.4, Switch 3.5) instead keeps the left operand and
+        # compiles the regex with the `i` flag, so `[A-Z]` still matches lowercase input.
+        if isinstance(lv, str) and not (is_regex and version >= 4):
+            lv = lv.lower()
+        if isinstance(r, str) and not is_regex:
+            r = r.lower()
+    if typ == "string":
+        # n8n compares strings as `left ?? ''` and `right ?? ''`.
+        lv = "" if lv is None or lv is U else lv
+        r = "" if r is None or r is U else r
+    elif lv is None or lv is U:
+        rn = None if r is U else r
         if op == "equals":
-            return r is None or r is U
-        return False
+            return rn is None  # JS: null === right
+        if op == "notEquals":
+            return rn is not None
+        if typ == "number" and is_num(rn) and op in ("gt", "gte", "lt", "lte"):
+            lv = 0  # JS relational comparison converts null to 0
+        else:
+            return False
     if op == "equals":
         if typ == "dateTime":
             return lv == r
@@ -128,7 +154,7 @@ def evaluate(left: Any, right: Any, typ: str, op: str, case_sensitive: bool, str
             return lv == r
         return lv == r and type(lv) is type(r) or (is_num(lv) and is_num(r) and lv == r)
     if op == "notEquals":
-        return not evaluate(left, right, typ, "equals", case_sensitive, strict)
+        return not evaluate(left, right, typ, "equals", case_sensitive, strict, version)
     if typ == "string":
         rs = r if isinstance(r, str) else ("" if r is None or r is U else to_str(r))
         if op == "contains":
@@ -146,7 +172,7 @@ def evaluate(left: Any, right: Any, typ: str, op: str, case_sensitive: bool, str
         if op in ("regex", "notRegex"):
             m = re.fullmatch(r"/(.*)/([a-z]*)", rs, re.S)
             pat, flags = (m.group(1), m.group(2)) if m else (rs, "")
-            f = re.I if "i" in flags or not case_sensitive else 0
+            f = re.I if "i" in flags or (not case_sensitive and version >= 4) else 0
             hit = re.search(pat, lv, f) is not None
             return hit if op == "regex" else not hit
     if typ in ("number", "dateTime"):
@@ -189,21 +215,22 @@ def evaluate(left: Any, right: Any, typ: str, op: str, case_sensitive: bool, str
     raise Unsupported(f"condition operator {typ}.{op}")
 
 
-def _options(ctx: NodeContext, cond: dict, node_opts: dict, item: Optional[Item], index: int) -> tuple[bool, bool]:
+def _options(ctx: NodeContext, cond: dict, node_opts: dict, item: Optional[Item], index: int) -> tuple[bool, bool, int]:
     opts = cond.get("options") or {}
     cs = ctx.resolve(opts.get("caseSensitive", True), item, index)
     tv = ctx.resolve(opts.get("typeValidation", "strict"), item, index)
     if truthy(ctx.resolve(node_opts.get("ignoreCase", False), item, index)):
         cs = False
     strict = tv != "loose" and not truthy(ctx.resolve(node_opts.get("looseTypeValidation", False), item, index))
-    return bool(truthy(cs)), strict
+    version = ctx.resolve(opts.get("version", 1), item, index)
+    return bool(truthy(cs)), strict, int(to_num(version)) if is_num(to_num(version)) and to_num(version) == to_num(version) else 1
 
 
 def filter_matches(ctx: NodeContext, cond: Any, item: Item, index: int, node_opts: Optional[dict] = None) -> bool:
     """Evaluate an n8n "filter" parameter value (`{conditions:[...], combinator, options}`) for one item."""
     if not isinstance(cond, dict):
         raise Unsupported("condition parameter shape")
-    cs, strict = _options(ctx, cond, node_opts or {}, item, index)
+    cs, strict, version = _options(ctx, cond, node_opts or {}, item, index)
     combinator = ctx.resolve(cond.get("combinator", "and"), item, index)
     results = []
     for c in cond.get("conditions") or []:
@@ -212,7 +239,7 @@ def filter_matches(ctx: NodeContext, cond: Any, item: Item, index: int, node_opt
         op = operator.get("operation", "equals")
         left = ctx.resolve(c.get("leftValue", ""), item, index)
         right = U if operator.get("singleValue") or op in _UNARY else ctx.resolve(c.get("rightValue", ""), item, index)
-        r = evaluate(left, right, typ, op, cs, strict)
+        r = evaluate(left, right, typ, op, cs, strict, version)
         if combinator == "or" and r:
             return True
         if combinator != "or" and not r:

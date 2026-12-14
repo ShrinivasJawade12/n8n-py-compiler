@@ -160,7 +160,13 @@ def test_slack_post_message(monkeypatch):
     params = {"select": "channel", "channelId": RL("C1"), "text": "deploy done", "otherOptions": {"mrkdwn": False}}
     r = run(services.slack, params, 2.2, [{}], api, "CRED_SL", {"ACCESSTOKEN": "xoxb"}, monkeypatch)
     assert r.error is None, r.error
-    assert api.requests[0]["body"] == {"channel": "C1", "text": "deploy done", "mrkdwn": False}
+    body = api.requests[0]["body"]
+    # Slack 2.1+: n8n appends a link to the workflow unless includeLinkToWorkflow is false.
+    assert body["channel"] == "C1" and body["mrkdwn"] is False
+    assert body["text"].startswith("deploy done\n_Automated with this <http://localhost:5678/workflow/")
+    params["otherOptions"]["includeLinkToWorkflow"] = False
+    run(services.slack, params, 2.2, [{}], api, "CRED_SL", {"ACCESSTOKEN": "xoxb"}, monkeypatch)
+    assert api.requests[1]["body"]["text"] == "deploy done"
     assert api.requests[0]["headers"]["authorization"] == "Bearer xoxb"
 
 

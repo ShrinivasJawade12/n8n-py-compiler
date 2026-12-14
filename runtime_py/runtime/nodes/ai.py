@@ -79,19 +79,38 @@ def _short(spec: NodeSpec) -> str:
     return spec.type.rsplit(".", 1)[-1]
 
 
+# Default `model` per lmChatAnthropic version (n8n 2.50.11 LmChatAnthropic.node.ts).
+_ANTHROPIC_DEFAULT = {1.3: "claude-sonnet-4-5-20250929", 1.4: "claude-sonnet-4-6", 1.5: "claude-sonnet-4-6", 1.6: "claude-sonnet-5"}
+
+
 class ChatModel:
     """One chat-model sub-node, bound to the parent's current item."""
 
     def __init__(self, ctx: NodeContext, spec: NodeSpec, item: Optional[Item], i: int) -> None:
         self.ctx, self.spec, self.kind = ctx, spec, _short(spec)
         p = lambda path, d=None: sub_param(ctx, spec, path, item, i, d)  # noqa: E731
-        default_model = {"lmChatOpenAi": "gpt-4.1-mini" if spec.version >= 1.2 else "gpt-4o-mini",
-                         "lmChatGoogleGemini": "models/gemini-1.5-flash"}.get(self.kind)
+        # Defaults as declared by n8n 2.50.11 for each node version (an export omits a parameter
+        # that still has its default value).
+        default_model = {"lmChatOpenAi": "gpt-5-mini" if spec.version >= 1.2 else "gpt-4o-mini",
+                         "lmChatGoogleGemini": "models/gemini-3-flash-preview" if spec.version >= 1.1 else "models/gemini-2.5-flash",
+                         "lmChatDeepSeek": "deepseek-flash" if spec.version >= 1.1 else "deepseek-chat",
+                         "lmChatAnthropic": _ANTHROPIC_DEFAULT.get(spec.version)}.get(self.kind)
         self.model = to_str(_rl(p("modelName") if self.kind == "lmChatGoogleGemini" else p("model", default_model)))
         if not self.model or self.model == "undefined":
             raise ModelError(f"no model selected on '{spec.name}'")
         self.options: dict[str, Any] = to_json_value(p("options", {}) or {})
         self.cred: dict[str, str] = ctx.credential(spec.credentials[0]) if spec.credentials else {}
+        if self.kind == "lmChatAzureOpenAi":
+            if p("authentication", "azureOpenAiApi") not in ("azureOpenAiApi", "apiKey"):
+                raise Unsupported("Azure OpenAI Entra ID (OAuth2) authentication")
+            if p("modelFamily", "openai") != "openai":
+                raise Unsupported(f"Azure model family '{p('modelFamily')}'")
+            if truthy(p("responsesApiEnabled", False)) or (self.options.get("extraBody") not in (None, "", "{}")):
+                raise Unsupported("Azure OpenAI Responses API / extra body")
+        # lmChatOpenAi 1.3+: "Use Responses API" defaults to on.
+        self.responses = self.kind == "lmChatOpenAi" and spec.version >= 1.3 and truthy(p("responsesApiEnabled", True))
+        if self.kind == "lmChatOpenAi" and p("builtInTools", None):
+            raise Unsupported("OpenAI chat model built-in tools (web search, file search, code interpreter)")
 
     def _opt(self, *names: str) -> Any:
         for n in names:
@@ -104,8 +123,11 @@ class ChatModel:
         t = self._opt("timeout")
         return float(t) / 1000 if t else 360.0
 
-    async def chat(self, messages: list[Message], tools: Optional[list[dict]] = None, json_mode: bool = False) -> Message:
-        """Returns `{"content": str, "tool_calls": [{"id", "name", "args"}]}`."""
+    async def chat(self, messages: list[Message], tools: Optional[list[dict]] = None, json_mode: bool = False,
+                   force_tool: bool = False) -> Message:
+        """Returns `{"content": str, "tool_calls": [{"id", "name", "args"}]}`.
+        `force_tool`: require a tool call (AI Agent 3.x "Force Tool Call on First Iteration")."""
+        self.force_tool = bool(force_tool and tools)
         retries = int(self._opt("maxRetries") or 2)
         last: Exception | None = None
         for _ in range(retries + 1):
@@ -114,6 +136,8 @@ class ChatModel:
                     return await self._anthropic(messages, tools)
                 if self.kind == "lmChatGoogleGemini":
                     return await self._gemini(messages, tools, json_mode)
+                if self.responses:
+                    return await self._openai_responses(messages, tools, json_mode)
                 return await self._openai(messages, tools, json_mode)
             except httpx.TransportError as e:
                 last = e
@@ -145,6 +169,8 @@ class ChatModel:
             body["response_format"] = {"type": "json_object"}
         if tools:
             body["tools"] = [{"type": "function", "function": t} for t in tools]
+            if self.force_tool:
+                body["tool_choice"] = "required"
         async with _client(self.ctx, self.spec.id) as c:
             r = await c.post(url, json=body, headers=headers, timeout=self.timeout)
         if r.status_code >= 400:
@@ -153,6 +179,51 @@ class ChatModel:
         calls = [{"id": tc.get("id", ""), "name": tc["function"]["name"], "args": _loads(tc["function"].get("arguments") or "{}")}
                  for tc in msg.get("tool_calls") or []]
         return {"content": msg.get("content") or "", "tool_calls": calls, "raw": r.json()}
+
+    # --- OpenAI Responses API (lmChatOpenAi 1.3+ default) ----------------------
+    async def _openai_responses(self, messages: list[Message], tools: Optional[list[dict]], json_mode: bool) -> Message:
+        base = (self._opt("baseURL") or self.cred.get("url") or "https://api.openai.com/v1").rstrip("/")
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.cred.get('apikey', '')}"}
+        items: list[dict] = []
+        instructions = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+        for m in messages:
+            if m["role"] == "system":
+                continue
+            if m["role"] == "tool":
+                items.append({"type": "function_call_output", "call_id": m["tool_call_id"], "output": m["content"]})
+            elif m["role"] == "assistant" and m.get("tool_calls"):
+                if m.get("content"):
+                    items.append({"role": "assistant", "content": m["content"]})
+                items += [{"type": "function_call", "call_id": t["id"], "name": t["name"], "arguments": json.dumps(t["args"])}
+                          for t in m["tool_calls"]]
+            else:
+                items.append({"role": m["role"], "content": m["content"]})
+        body: dict[str, Any] = {"model": self.model, "input": items}
+        if instructions:
+            body["instructions"] = instructions
+        for src, dst in (("temperature", "temperature"), ("topP", "top_p"), ("maxTokens", "max_output_tokens")):
+            v = self._opt(src)
+            if v is not None and not (src == "maxTokens" and v == -1):
+                body[dst] = v
+        if json_mode:
+            body["text"] = {"format": {"type": "json_object"}}
+        if tools:
+            body["tools"] = [{"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]}
+                             for t in tools]
+            if self.force_tool:
+                body["tool_choice"] = "required"
+        async with _client(self.ctx, self.spec.id) as c:
+            r = await c.post(base + "/responses", json=body, headers=headers, timeout=self.timeout)
+        if r.status_code >= 400:
+            raise ModelError(f"lmChatOpenAi API error {r.status_code}: {r.text[:500]}")
+        data = r.json()
+        text, calls = "", []
+        for o in data.get("output") or []:
+            if o.get("type") == "message":
+                text += "".join(c.get("text", "") for c in o.get("content") or [] if c.get("type") == "output_text")
+            elif o.get("type") == "function_call":
+                calls.append({"id": o.get("call_id", ""), "name": o["name"], "args": _loads(o.get("arguments") or "{}")})
+        return {"content": text, "tool_calls": calls, "raw": data}
 
     # --- Anthropic -------------------------------------------------------------
     async def _anthropic(self, messages: list[Message], tools: Optional[list[dict]]) -> Message:
@@ -183,6 +254,9 @@ class ChatModel:
                 body[dst] = v
         if tools:
             body["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools]
+            if self.force_tool:
+                body["tool_choice"] = {"type": "any"}
+        self._anthropic_thinking(body)
         base = (self.cred.get("url") or "https://api.anthropic.com").rstrip("/")
         headers = {"x-api-key": self.cred.get("apikey", ""), "anthropic-version": "2023-06-01", "Content-Type": "application/json"}
         async with _client(self.ctx, self.spec.id) as c:
@@ -193,6 +267,29 @@ class ChatModel:
         text = "".join(b.get("text", "") for b in data.get("content") or [] if b.get("type") == "text")
         calls = [{"id": b["id"], "name": b["name"], "args": b.get("input") or {}} for b in data.get("content") or [] if b.get("type") == "tool_use"]
         return {"content": text, "tool_calls": calls, "raw": data}
+
+    def _anthropic_thinking(self, body: dict) -> None:
+        """Extended thinking, per lmChatAnthropic version (n8n 2.50.11 LmChatAnthropic.node.ts).
+        Nothing is sent unless set, so the model's own default applies."""
+        if self.spec.version >= 1.5:
+            mode = self._opt("thinkingMode")
+            if mode == "disabled":
+                body["thinking"] = {"type": "disabled"}
+            elif mode == "adaptive":
+                body["thinking"] = {"type": "adaptive"}
+                body["output_config"] = {"effort": self._opt("effort") or "medium"}
+                for k in ("top_k", "top_p", "temperature"):
+                    body.pop(k, None)
+            elif mode == "manual":
+                if self.model.startswith("claude-opus-4-7"):
+                    raise ModelError(f"Manual thinking mode is not supported on {self.model}")
+                body["thinking"] = {"type": "enabled", "budget_tokens": int(self._opt("thinkingBudget") or 1024)}
+        else:
+            t = self._opt("thinking")
+            if t is False:
+                body["thinking"] = {"type": "disabled"}
+            elif t is True:
+                body["thinking"] = {"type": "enabled", "budget_tokens": int(self._opt("thinkingBudget") or 1024)}
 
     # --- Google Gemini ---------------------------------------------------------
     async def _gemini(self, messages: list[Message], tools: Optional[list[dict]], json_mode: bool) -> Message:
@@ -223,6 +320,8 @@ class ChatModel:
             body["generationConfig"] = gen
         if tools:
             body["tools"] = [{"functionDeclarations": tools}]
+            if getattr(self, "force_tool", False):
+                body["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
         host = (self.cred.get("host") or "https://generativelanguage.googleapis.com").rstrip("/")
         model = self.model if self.model.startswith("models/") else "models/" + self.model
         async with _client(self.ctx, self.spec.id) as c:
@@ -263,11 +362,11 @@ def models(ctx: NodeContext, item: Optional[Item], i: int, spec: Optional[NodeSp
 
 
 async def chat_with_fallback(ctx: NodeContext, ms: list[ChatModel], messages: list[Message], tools: Optional[list[dict]] = None,
-                             json_mode: bool = False) -> Message:
+                             json_mode: bool = False, force_tool: bool = False) -> Message:
     err: Exception | None = None
     for m in ms:  # the second model is n8n's optional fallback model
         try:
-            return await m.chat(messages, tools, json_mode)
+            return await m.chat(messages, tools, json_mode, force_tool)
         except ModelError as e:
             err = e
     raise err or ModelError("no model")
@@ -289,7 +388,10 @@ class Memory:
             key = (item.json if item else {}).get("sessionId")
             if key in (None, U, ""):
                 raise JSError("No session ID found (expected 'sessionId' in the input; or set a custom session key)")
-        self.key = (spec.id, to_str(key))
+            if spec.version >= 1.4:
+                # 1.4+: a session from the Chat Trigger is scoped per memory node
+                key = f"{to_str(key)}__{re.sub(r'[^A-Za-z0-9_-]', '_', spec.name)}"
+        self.key = ("", to_str(key)) if spec.version >= 1.4 else (spec.id, to_str(key))
         self.k = int(sub_param(ctx, spec, "contextWindowLength", item, i, 5))
 
     def load(self) -> list[Message]:
@@ -530,8 +632,9 @@ async def agent(ctx: NodeContext, inputs: Outputs, params: dict, version: float)
         messages.append({"role": "user", "content": text})
         steps: list[dict] = []
         answer = ""
-        for _ in range(max_iter):
-            reply = await chat_with_fallback(ctx, ms, messages, [t.schema() for t in tools] or None)
+        force = version >= 3 and truthy(ctx.resolve(opts.get("forceToolCallOnFirstIteration", False), it, i))
+        for n_iter in range(max_iter):
+            reply = await chat_with_fallback(ctx, ms, messages, [t.schema() for t in tools] or None, force_tool=force and n_iter == 0)
             if not reply["tool_calls"]:
                 answer = reply["content"]
                 break
@@ -542,7 +645,9 @@ async def agent(ctx: NodeContext, inputs: Outputs, params: dict, version: float)
                 steps.append({"action": {"tool": call["name"], "toolInput": call["args"]}, "observation": result})
                 messages.append({"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": result})
         else:
-            raise JSError("Agent stopped due to max iterations.")
+            if version >= 3:
+                raise JSError(f"Max iterations ({max_iter}) reached. The agent could not complete the task within the allowed number of iterations.")
+            answer = "Agent stopped due to max iterations."  # LangChain AgentExecutor (agent 1.x/2.x) returns this as output
         if mem:
             mem.save(text, answer)
         data: dict[str, Any] = {"output": await parser.parse(answer) if parser else answer}
@@ -576,7 +681,10 @@ async def chain_llm(ctx: NodeContext, inputs: Outputs, params: dict, version: fl
 
 
 async def openai(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
-    """OpenAI node: Text → Message a Model (other resources are reported as unsupported)."""
+    """OpenAI node: Text → Message a Model (1.x, Chat Completions) or Text → Response
+    (2.x, Responses API). Other resources are reported as unsupported."""
+    if version >= 2:
+        return await _openai_v2(ctx, inputs, params, version)
     out: list[Item] = []
     async with _client(ctx, ctx.spec.id) as c:
         for i, it in enumerate(inputs[0]):
@@ -613,6 +721,98 @@ async def openai(ctx: NodeContext, inputs: Outputs, params: dict, version: float
                     pass
             simplify = truthy(ctx.param(params, "simplify", it, i, True))
             out.append(ctx.new_item(choice if simplify else data, it))
+    return [out]
+
+
+_V2_OPTIONS = {"instructions", "maxTokens", "temperature", "topP", "store", "parallelToolCalls", "previousResponseId",
+               "conversationId", "serviceTier", "textFormat", "maxToolsIterations", "maxToolCalls", "promptCacheKey",
+               "safetyIdentifier", "topLogprobs", "truncation", "reasoning", "metadata", "include"}
+
+
+async def _openai_v2(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
+    """n8n 2.50.11 vendors/OpenAi/v2/actions/text/response.operation.ts (text messages only)."""
+    out: list[Item] = []
+    async with _client(ctx, ctx.spec.id) as c:
+        for i, it in enumerate(inputs[0]):
+            resource = ctx.param(params, "resource", it, i, "text")
+            op = ctx.param(params, "operation", it, i, "response")
+            if resource != "text" or op != "response":
+                raise Unsupported(f"OpenAI node {resource}/{op}")
+            if ctx.attached("ai_tool") and ctx.param(params, "hideTools", it, i, "") != "hide":
+                raise Unsupported("OpenAI node with tools")
+            if ctx.param(params, "builtInTools", it, i, {}):
+                raise Unsupported("OpenAI built-in tools (web search, file search, code interpreter)")
+            msgs = ctx.param(params, "responses.values", it, i, []) or []
+            if not any((m.get("type") in (None, "text")) and isinstance(m.get("content"), str) and m["content"].strip() for m in msgs):
+                raise JSError("A non-empty prompt is required.")
+            items = []
+            for m in msgs:
+                if m.get("type", "text") != "text":
+                    raise Unsupported(f"OpenAI message type '{m.get('type')}'")
+                role = m.get("role", "user")
+                part = "output_text" if role == "assistant" else "input_text"
+                content = {"type": part, "text": to_str(m.get("content", ""))}
+                if part == "output_text":
+                    content["annotations"] = []
+                items.append({"role": role, "content": [content]})
+            opts = to_json_value(ctx.param(params, "options", it, i, {}) or {})
+            extra = set(opts) - _V2_OPTIONS
+            if extra or (opts.get("backgroundMode") or {}).get("values", {}).get("enabled"):
+                raise Unsupported(f"OpenAI options {sorted(extra) or ['backgroundMode']}")
+            body: dict[str, Any] = {"model": to_str(_rl(ctx.param(params, "modelId", it, i, ""))), "input": items,
+                                    "parallel_tool_calls": opts.get("parallelToolCalls", True), "store": opts.get("store", True),
+                                    "background": False}
+            for src, dst in (("instructions", "instructions"), ("maxTokens", "max_output_tokens"), ("previousResponseId", "previous_response_id"),
+                             ("promptCacheKey", "prompt_cache_key"), ("safetyIdentifier", "safety_identifier"), ("serviceTier", "service_tier"),
+                             ("temperature", "temperature"), ("topP", "top_p"), ("topLogprobs", "top_logprobs"), ("maxToolCalls", "max_tool_calls")):
+                if opts.get(src) not in (None, ""):
+                    body[dst] = opts[src]
+            if "truncation" in opts:
+                body["truncation"] = "auto" if opts["truncation"] else "disabled"
+            if opts.get("conversationId"):
+                body["conversation"] = opts["conversationId"]
+            if opts.get("include"):
+                body["include"] = opts["include"]
+            if opts.get("metadata"):
+                body["metadata"] = json.loads(opts["metadata"]) if isinstance(opts["metadata"], str) else opts["metadata"]
+            if opts.get("reasoning"):
+                r_ = (opts["reasoning"] or {}).get("reasoningOptions") or {}
+                body["reasoning"] = {k: v for k, v in {"effort": r_.get("effort"),
+                                     "summary": r_.get("summary") if r_.get("summary") not in (None, "none") else None}.items() if v not in (None, "")}
+            tf = ((opts.get("textFormat") or {}).get("textOptions")) if opts.get("textFormat") else None
+            if tf is not None:
+                cfg: dict[str, Any] = {}
+                if tf.get("verbosity"):
+                    cfg["verbosity"] = tf["verbosity"]
+                if tf.get("type") == "json_schema":
+                    schema = json.loads(tf["schema"]) if isinstance(tf.get("schema"), str) else tf.get("schema")
+                    cfg["format"] = {k: v for k, v in {"type": "json_schema", "name": tf.get("name"), "schema": schema}.items() if v not in (None, "")}
+                elif tf.get("type") == "json_object":
+                    cfg["format"] = {"type": "json_object"}
+                    body["input"] = [{"role": "system", "content": [{"type": "input_text",
+                                      "text": "You are a helpful assistant designed to output JSON."}]}] + body["input"]
+                elif tf.get("type") == "text":
+                    cfg["format"] = {"type": "text"}
+                body["text"] = cfg
+            cred = ctx.credential(ctx.spec.credentials[0]) if ctx.spec.credentials else {}
+            base = (cred.get("url") or "https://api.openai.com/v1").rstrip("/")
+            r = await c.post(base + "/responses", json=body, headers={"Authorization": f"Bearer {cred.get('apikey', '')}"}, timeout=300)
+            if r.status_code >= 400:
+                raise ModelError(f"OpenAI API error {r.status_code}: {r.text[:500]}")
+            data = r.json()
+            fmt = ((body.get("text") or {}).get("format") or {}).get("type")
+            if fmt in ("json_object", "json_schema"):
+                try:
+                    for o in data.get("output") or []:
+                        for part in (o.get("content") or []) if o.get("type") == "message" else []:
+                            if part.get("type") == "output_text":
+                                part["text"] = json.loads(part["text"])
+                except ValueError:
+                    pass  # n8n ignores parse failures
+            if truthy(ctx.param(params, "simplify", it, i, True)):
+                out.append(ctx.new_item({"output": [o for o in data.get("output") or [] if o.get("type") == "message"]}, it))
+            else:
+                out.append(ctx.new_item(data, it))
     return [out]
 
 

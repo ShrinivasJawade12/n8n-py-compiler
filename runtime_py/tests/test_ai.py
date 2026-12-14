@@ -219,3 +219,91 @@ def test_memory_requires_session_id(monkeypatch):
     nodes = agent_nodes("lmChatOpenAi", {"model": "m"}, "openAiApi")
     r = run(nodes, [], ATT, "agent", [{"chatInput": "hi"}], Provider([]), {"CRED_OPENAIAPI_X_APIKEY": "k"}, monkeypatch)
     assert isinstance(r.error.error, JSError) and "session" in str(r.error).lower()
+
+
+# --- newer node versions (n8n 2.50.11) ---------------------------------------------------
+
+def responses_msg(text="", calls=()):
+    out = [{"type": "function_call", "call_id": c[0], "name": c[1], "arguments": c[2]} for c in calls]
+    if text:
+        out.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+    return {"output": out}
+
+
+def test_openai_chat_model_13_uses_responses_api(monkeypatch):
+    p = Provider([responses_msg(calls=[("c1", "calc", '{"input": "1+1"}')]), responses_msg("2")])
+    nodes = [node("agent", "agent", ai.agent, {"options": {"systemMessage": "S"}}, 3.1),
+             node("model", "lmChatOpenAi", params={}, version=1.3, creds=["CRED_OPENAIAPI_X"]), node("calc", "toolCalculator")]
+    r = run(nodes, [], {"agent": {"ai_languageModel": ["model"], "ai_tool": ["calc"]}}, "agent", [{"chatInput": "1+1?"}], p,
+            {"CRED_OPENAIAPI_X_APIKEY": "k"}, monkeypatch)
+    assert r.error is None, r.error
+    assert r.items("agent") == [{"json": {"output": "2"}}]
+    first, second = p.requests[0], p.requests[1]
+    assert first["url"] == "https://api.openai.com/v1/responses"
+    assert first["body"]["model"] == "gpt-5-mini" and first["body"]["instructions"] == "S"
+    assert first["body"]["tools"][0] == {"type": "function", "name": "calc", "description": first["body"]["tools"][0]["description"],
+                                         "parameters": {"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"]}}
+    assert {"type": "function_call_output", "call_id": "c1", "output": "2"} in second["body"]["input"]
+
+
+def test_agent_v3_max_iterations_is_an_error_v2_is_output(monkeypatch):
+    loop = {"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c", "type": "function", "function": {"name": "calc", "arguments": '{"input": "1"}'}}]}}]}
+    att = {"agent": {"ai_languageModel": ["model"], "ai_tool": ["calc"]}}
+    for version, expect_error in ((3.0, True), (2.2, False)):
+        nodes = [node("agent", "agent", ai.agent, {"options": {"maxIterations": 2}}, version),
+                 node("model", "lmChatOpenAi", params={"model": "m"}, creds=["CRED_OPENAIAPI_X"]), node("calc", "toolCalculator")]
+        r = run(nodes, [], att, "agent", [{"chatInput": "x"}], Provider([loop, loop]), {"CRED_OPENAIAPI_X_APIKEY": "k"}, monkeypatch)
+        if expect_error:
+            assert r.error is not None and "Max iterations (2) reached" in str(r.error)
+        else:
+            assert r.items("agent") == [{"json": {"output": "Agent stopped due to max iterations."}}]
+
+
+def test_agent_v3_force_tool_call_first_iteration(monkeypatch):
+    p = Provider([{"content": [{"type": "tool_use", "id": "t", "name": "calc", "input": {"input": "2"}}]},
+                  {"content": [{"type": "text", "text": "2"}]}])
+    nodes = [node("agent", "agent", ai.agent, {"options": {"forceToolCallOnFirstIteration": True}}, 3.1),
+             node("model", "lmChatAnthropic", params={}, version=1.6, creds=["CRED_ANTHROPICAPI_X"]), node("calc", "toolCalculator")]
+    r = run(nodes, [], {"agent": {"ai_languageModel": ["model"], "ai_tool": ["calc"]}}, "agent", [{"chatInput": "x"}], p,
+            {"CRED_ANTHROPICAPI_X_APIKEY": "k"}, monkeypatch)
+    assert r.error is None, r.error
+    assert p.requests[0]["body"]["tool_choice"] == {"type": "any"} and "tool_choice" not in p.requests[1]["body"]
+    assert p.requests[0]["body"]["model"] == "claude-sonnet-5"  # lmChatAnthropic 1.6 default
+
+
+def test_anthropic_adaptive_thinking(monkeypatch):
+    p = Provider([{"content": [{"type": "text", "text": "ok"}]}])
+    nodes = [node("chain", "chainLlm", ai.chain_llm, {"promptType": "define", "text": "hi"}, 1.9),
+             node("model", "lmChatAnthropic", params={"options": {"thinkingMode": "adaptive", "temperature": 0.5}}, version=1.5,
+                  creds=["CRED_ANTHROPICAPI_X"])]
+    r = run(nodes, [], {"chain": {"ai_languageModel": ["model"]}}, "chain", [{}], p, {"CRED_ANTHROPICAPI_X_APIKEY": "k"}, monkeypatch)
+    assert r.error is None, r.error
+    b = p.requests[0]["body"]
+    assert b["thinking"] == {"type": "adaptive"} and b["output_config"] == {"effort": "medium"} and "temperature" not in b
+    assert b["model"] == "claude-sonnet-4-6"
+
+
+def test_memory_14_is_scoped_per_memory_node(monkeypatch):
+    replies = [openai_msg("a"), openai_msg("b")]
+    p = Provider(replies)
+    for name, version in (("Mem A", 1.4), ("Mem B", 1.4)):
+        nodes = [node("agent", "agent", ai.agent, {}, 2.2), node("model", "lmChatOpenAi", params={"model": "m"}, creds=["CRED_OPENAIAPI_X"]),
+                 NodeSpec("mem", name, LC + "memoryBufferWindow", version, None, ["main"], params={})]
+        run(nodes, [], {"agent": {"ai_languageModel": ["model"], "ai_memory": ["mem"]}}, "agent",
+            [{"sessionId": "scoped", "chatInput": name}], p, {"CRED_OPENAIAPI_X_APIKEY": "k"}, monkeypatch)
+    # The second memory node (different name) does not see the first one's history.
+    assert [m["role"] for m in p.requests[1]["body"]["messages"]] == ["system", "user"]
+
+
+def test_openai_node_v2_response(monkeypatch):
+    params = {"modelId": {"__rl": True, "value": "gpt-4.1", "mode": "list"}, "responses": {"values": [{"content": "Hi"}]},
+              "options": {"instructions": "Be nice", "textFormat": {"textOptions": {"type": "json_object"}}}}
+    n = NodeSpec("oa", "OpenAI", LC + "openAi", 2.1, lambda c, i: ai.openai(c, i, params, 2.1), ["main"], credentials=["CRED_OPENAIAPI_X"])
+    p = Provider([{"id": "r1", "output": [{"type": "reasoning"}, {"type": "message", "content": [{"type": "output_text", "text": '{"a": 1}'}]}]}])
+    r = run([n], [], {}, "oa", [{}], p, {"CRED_OPENAIAPI_X_APIKEY": "k"}, monkeypatch)
+    assert r.error is None, r.error
+    assert r.items("oa") == [{"json": {"output": [{"type": "message", "content": [{"type": "output_text", "text": {"a": 1}}]}]}}]
+    b = p.requests[0]["body"]
+    assert p.requests[0]["url"].endswith("/v1/responses") and b["store"] is True and b["parallel_tool_calls"] is True
+    assert b["input"][0]["role"] == "system" and b["input"][1] == {"role": "user", "content": [{"type": "input_text", "text": "Hi"}]}

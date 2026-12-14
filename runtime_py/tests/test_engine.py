@@ -98,3 +98,73 @@ def test_paired_item_lineage():
     nodes = {n.id: n for n in [trig(), spec("a"), spec("c", check)]}
     r = run(Workflow(nodes, [("t", 0, "a", 0), ("a", 0, "c", 0)]), [{"n": 1}, {"n": 2}])
     assert r.items("c") == [{"json": {"orig": 1}}, {"json": {"orig": 2}}]
+
+
+# --- filter parameter versions (IF 2.3/2.4, Filter 2.3/2.4, Switch 3.4/3.5) -----------------
+from runtime.nodes.conditions import evaluate  # noqa: E402
+
+
+def test_filter_v3_empty_string_is_null_for_numbers():
+    # v1/v2: '' converts to 0, so 0 == '' is true (loose).
+    assert evaluate("", 0, "number", "equals", True, False, 2) is True
+    # v3+: '' is an empty value, so it is not equal to 0 and `is empty`-style null rules apply.
+    assert evaluate("", 0, "number", "equals", True, False, 3) is False
+    assert evaluate([], 5, "number", "lt", True, True, 3) is True  # JS: null < 5
+    assert evaluate("", None, "number", "notEquals", True, True, 3) is False
+    assert evaluate("", 5, "number", "notEquals", True, True, 3) is True
+    assert evaluate("", -1, "number", "gt", True, True, 3) is True  # JS: null > -1
+
+
+def test_null_string_compares_as_empty_string():
+    assert evaluate(None, "", "string", "equals", True, True) is True
+    assert evaluate(None, "", "string", "contains", True, True) is True
+    assert evaluate(None, "x", "string", "notEquals", True, True) is True
+    assert evaluate(None, "x", "string", "startsWith", True, True) is False
+
+
+def test_regex_case_insensitive_v1_to_v3_lowercases_left_only():
+    # Pattern is never lowercased; left is lowercased; no `i` flag before v4.
+    assert evaluate("ABC", "^abc$", "string", "regex", False, True, 3) is True
+    assert evaluate("ABC", "^[A-Z]+$", "string", "regex", False, True, 3) is False
+
+
+def test_regex_case_insensitive_v4_uses_i_flag():
+    assert evaluate("ABC", "^[A-Z]+$", "string", "regex", False, True, 4) is True
+    assert evaluate("abc", "^[A-Z]+$", "string", "regex", False, True, 4) is True
+
+
+def test_loose_boolean_falls_back_to_js_truthiness():
+    assert evaluate("hello", None, "boolean", "true", True, False) is True
+    assert evaluate("", None, "boolean", "false", True, False) is True
+
+
+# --- HTTP Request 4.3 / 4.4 ---------------------------------------------------------------
+import pytest  # noqa: E402
+import httpx  # noqa: E402
+from runtime.jsvalues import Unsupported  # noqa: E402
+from runtime.nodes.http import _check_redirect, _query_params  # noqa: E402
+
+
+def test_http_repeated_query_names_by_version():
+    pairs = [("a", "1"), ("b", "x"), ("a", "2")]
+    assert _query_params(pairs, 4.2, None) == [("a", "2"), ("b", "x")]
+    assert _query_params(pairs, 4.3, "brackets") == [("a[]", "1"), ("a[]", "2"), ("b", "x")]
+    assert _query_params(pairs, 4.3, "indices") == [("a[0]", "1"), ("a[1]", "2"), ("b", "x")]
+    assert _query_params(pairs, 4.3, "repeat") == [("a", "1"), ("a", "2"), ("b", "x")]
+    with pytest.raises(Unsupported):
+        _query_params(pairs, 4.3, None)
+
+
+def test_http_cross_origin_redirect_with_credentials():
+    def handler(req):
+        if req.url.host == "a.test":
+            return httpx.Response(302, headers={"location": "https://b.test/x"})
+        return httpx.Response(200, json={"auth": req.headers.get("authorization")})
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as c:
+        resp = c.get("https://a.test/", headers={"Authorization": "Bearer t"})
+    assert resp.json() == {"auth": None}  # httpx drops it, as n8n 4.4+ does by default
+    _check_redirect(resp, {"Authorization": "Bearer t"}, None, 4.4, False)
+    with pytest.raises(Unsupported):
+        _check_redirect(resp, {"Authorization": "Bearer t"}, None, 4.3, False)
+    with pytest.raises(Unsupported):
+        _check_redirect(resp, {"Authorization": "Bearer t"}, None, 4.5, True)

@@ -67,6 +67,10 @@ fn one_of(n: &IrNode, path: &str, default: &str, allowed: &[&str], what: &str) -
 }
 
 fn check_http(n: &IrNode) -> Result<(), String> {
+    // 4.5 adds n8n NodeApiError-formatted `details` to error items; not reproduced.
+    if n.source.type_version >= 4.5 && n.error_policy != crate::frontend::ast::OnError::StopWorkflow {
+        return Err("HTTP Request 4.5 'continue on error' items carry n8n's formatted error details, which are not implemented".into());
+    }
     one_of(n, "authentication", "none", &["none", "genericCredentialType", "predefinedCredentialType"], "authentication")?;
     if const_str(n, "authentication") == Some("predefinedCredentialType") {
         predefined_auth_kind(n)?;
@@ -152,6 +156,8 @@ fn check_set(n: &IrNode) -> Result<(), String> {
     Ok(())
 }
 fn check_webhook(n: &IrNode) -> Result<(), String> {
+    // The generated server does not authenticate callers: refuse rather than expose the endpoint.
+    one_of(n, "authentication", "none", &["none"], "Webhook authentication")?;
     one_of(n, "responseMode", "onReceived", &["onReceived", "lastNode"], "Webhook response mode")?;
     match n.param("path") {
         Some(IrValue::Const { v: Value::String(_) }) => Ok(()),
@@ -160,10 +166,42 @@ fn check_webhook(n: &IrNode) -> Result<(), String> {
 }
 fn check_schedule(n: &IrNode) -> Result<(), String> {
     match n.param("rule") {
-        None => Ok(()),
-        Some(v) if is_const(v) => Ok(()),
-        _ => Err("Schedule rule must be constant".into()),
+        None => {}
+        Some(v) if is_const(v) => {}
+        _ => return Err("Schedule rule must be constant".into()),
     }
+    // 1.4 node settings: only n8n's default ("don't run missed executions", instance grace) is reproduced.
+    one_of(n, "misfirePolicy", "skip", &["skip"], "Schedule misfire policy")?;
+    if n.param("misfireGraceSeconds").and_then(|v| v.as_const()).and_then(Value::as_f64).is_some_and(|g| g >= 1.0) {
+        return Err("Schedule misfire grace period is not supported".into());
+    }
+    if n.source.type_version >= 1.3 {
+        validate_intervals(n)?;
+    }
+    Ok(())
+}
+
+/// ScheduleTrigger 1.3+ `validateInterval` (n8n GenericFunctions.ts): n8n refuses to activate.
+fn validate_intervals(n: &IrNode) -> Result<(), String> {
+    let Some(rule) = n.param("rule") else { return Ok(()) };
+    let Some(IrValue::List { items }) = rule.get("interval") else { return Ok(()) };
+    for it in items {
+        let field = it.get("field").and_then(|v| v.as_const()).and_then(Value::as_str).unwrap_or("days");
+        let (key, lo, hi, what) = match field {
+            "seconds" => ("secondsInterval", 1.0, 59.0, "Seconds must be in range 1-59"),
+            "minutes" => ("minutesInterval", 1.0, 59.0, "Minutes must be in range 1-59"),
+            "hours" => ("hoursInterval", 1.0, 23.0, "Hours must be in range 1-23"),
+            "days" => ("daysInterval", 1.0, 31.0, "Days must be in range 1-31"),
+            "months" => ("monthsInterval", 1.0, f64::MAX, "Months must be larger than 0"),
+            _ => continue,
+        };
+        if let Some(v) = it.get(key).and_then(|v| v.as_const()).and_then(Value::as_f64) {
+            if v < lo || v > hi {
+                return Err(format!("Invalid interval: {what} (n8n refuses to activate this trigger)"));
+            }
+        }
+    }
+    Ok(())
 }
 fn check_code(n: &IrNode) -> Result<(), String> {
     one_of(n, "language", "javaScript", &["javaScript"], "Code language")?;
@@ -177,9 +215,17 @@ fn check_agent(n: &IrNode) -> Result<(), String> {
 fn check_chain(n: &IrNode) -> Result<(), String> {
     one_of(n, "promptType", "auto", &["auto", "define", "guardrails"], "prompt source")
 }
+fn check_chat_trigger(n: &IrNode) -> Result<(), String> {
+    // The generated chat endpoint does not authenticate users.
+    one_of(n, "authentication", "none", &["none"], "Chat Trigger authentication")
+}
 fn check_openai(n: &IrNode) -> Result<(), String> {
     one_of(n, "resource", "text", &["text"], "OpenAI resource")?;
-    one_of(n, "operation", "message", &["message"], "OpenAI operation")
+    if n.source.type_version >= 2.0 {
+        one_of(n, "operation", "response", &["response"], "OpenAI operation")
+    } else {
+        one_of(n, "operation", "message", &["message"], "OpenAI operation")
+    }
 }
 /// Chat-model sub-nodes: the model must be explicit where n8n's default is not known here.
 /// Service nodes: n8n defaults by node version, and the operations the runtime implements.
@@ -259,7 +305,8 @@ fn check_slack(n: &IrNode) -> Result<(), String> {
 }
 fn check_model(n: &IrNode) -> Result<(), String> {
     let short = n.source.n8n_type.rsplit('.').next().unwrap_or("");
-    let has_default = matches!(short, "lmChatOpenAi" | "lmChatGoogleGemini");
+    let has_default = matches!(short, "lmChatOpenAi" | "lmChatGoogleGemini" | "lmChatDeepSeek")
+        || (short == "lmChatAnthropic" && n.source.type_version >= 1.3);
     let p = if short == "lmChatGoogleGemini" { "modelName" } else { "model" };
     if !has_default && n.param(p).is_none() {
         return Err(format!("{short}: no model in the export (n8n's default for this version is not known to the compiler)"));
@@ -286,7 +333,7 @@ pub static REGISTRY: &[Converter] = &[
     Converter { op: "trigger.manual", versions: (1.0, 1.0), module: "triggers", func: "", packages: &[], extra: none, check: ok },
     Converter {
         op: "trigger.webhook",
-        versions: (1.0, 2.1),
+        versions: (1.0, 2.3),
         module: "triggers",
         func: "",
         packages: &["fastapi", "uvicorn"],
@@ -295,7 +342,7 @@ pub static REGISTRY: &[Converter] = &[
     },
     Converter {
         op: "trigger.schedule",
-        versions: (1.0, 1.2),
+        versions: (1.0, 1.4),
         module: "triggers",
         func: "",
         packages: &[],
@@ -304,14 +351,14 @@ pub static REGISTRY: &[Converter] = &[
     },
     Converter {
         op: "http.request",
-        versions: (3.0, 4.2),
+        versions: (3.0, 4.5),
         module: "http",
         func: "request",
         packages: &["httpx"],
         extra: http_extra,
         check: check_http,
     },
-    Converter { op: "flow.if", versions: (1.0, 2.2), module: "flow", func: "if_", packages: &[], extra: none, check: ok },
+    Converter { op: "flow.if", versions: (1.0, 2.4), module: "flow", func: "if_", packages: &[], extra: none, check: ok },
     Converter {
         op: "flow.switch",
         versions: (1.0, 1.0),
@@ -323,14 +370,14 @@ pub static REGISTRY: &[Converter] = &[
     },
     Converter {
         op: "flow.switch",
-        versions: (3.0, 3.2),
+        versions: (3.0, 3.5),
         module: "flow",
         func: "switch",
         packages: &[],
         extra: n_outputs,
         check: check_switch,
     },
-    Converter { op: "data.set", versions: (1.0, 3.4), module: "data", func: "set_", packages: &[], extra: none, check: check_set },
+    Converter { op: "data.set", versions: (1.0, 3.5), module: "data", func: "set_", packages: &[], extra: none, check: check_set },
     Converter { op: "data.code", versions: (1.0, 2.0), module: "data", func: "code", packages: &[], extra: none, check: check_code },
     Converter {
         op: "flow.merge",
@@ -341,26 +388,26 @@ pub static REGISTRY: &[Converter] = &[
         extra: none,
         check: check_merge_v1,
     },
-    Converter { op: "flow.merge", versions: (2.0, 3.1), module: "flow", func: "merge", packages: &[], extra: none, check: check_merge },
+    Converter { op: "flow.merge", versions: (2.0, 3.3), module: "flow", func: "merge", packages: &[], extra: none, check: check_merge },
     Converter { op: "flow.loop", versions: (3.0, 3.0), module: "flow", func: "loop", packages: &[], extra: none, check: ok },
-    Converter { op: "data.split_out", versions: (1.0, 1.0), module: "data", func: "split_out", packages: &[], extra: none, check: ok },
-    Converter { op: "flow.filter", versions: (2.0, 2.2), module: "flow", func: "filter_", packages: &[], extra: n_outputs, check: ok },
-    Converter { op: "flow.wait", versions: (1.0, 1.1), module: "flow", func: "wait", packages: &[], extra: none, check: check_wait },
+    Converter { op: "data.split_out", versions: (1.0, 1.1), module: "data", func: "split_out", packages: &[], extra: none, check: ok },
+    Converter { op: "flow.filter", versions: (2.0, 2.4), module: "flow", func: "filter_", packages: &[], extra: n_outputs, check: ok },
+    Converter { op: "flow.wait", versions: (1.0, 1.3), module: "flow", func: "wait", packages: &[], extra: none, check: check_wait },
     Converter { op: "flow.noop", versions: (1.0, 1.0), module: "flow", func: "noop", packages: &[], extra: none, check: ok },
     // ---- AI (generated code calls the provider's API at runtime) ----
     Converter {
         op: "trigger.chat",
-        versions: (1.0, 1.3),
+        versions: (1.0, 1.5),
         module: "triggers",
         func: "",
         packages: &["fastapi", "uvicorn"],
         extra: none,
-        check: ok,
+        check: check_chat_trigger,
     },
-    Converter { op: "ai.agent", versions: (1.6, 2.2), module: "ai", func: "agent", packages: &["httpx"], extra: none, check: check_agent },
+    Converter { op: "ai.agent", versions: (1.6, 3.1), module: "ai", func: "agent", packages: &["httpx"], extra: none, check: check_agent },
     Converter {
         op: "ai.chain_llm",
-        versions: (1.3, 1.7),
+        versions: (1.3, 1.9),
         module: "ai",
         func: "chain_llm",
         packages: &["httpx"],
@@ -414,7 +461,7 @@ pub static REGISTRY: &[Converter] = &[
     },
     Converter {
         op: "integration.slack",
-        versions: (2.0, 2.3),
+        versions: (1.0, 2.7),
         module: "services",
         func: "slack",
         packages: &["httpx"],
@@ -423,7 +470,7 @@ pub static REGISTRY: &[Converter] = &[
     },
     Converter {
         op: "ai.openai",
-        versions: (1.0, 1.8),
+        versions: (1.0, 2.3),
         module: "ai",
         func: "openai",
         packages: &["httpx"],
@@ -457,8 +504,8 @@ pub static REGISTRY: &[Converter] = &[
         extra: n_outputs,
         check: ok,
     },
-    Converter { op: "ai.model", versions: (1.0, 1.3), module: "ai", func: "", packages: &["httpx"], extra: none, check: check_model },
-    Converter { op: "ai.memory.buffer", versions: (1.0, 1.3), module: "ai", func: "", packages: &[], extra: none, check: ok },
+    Converter { op: "ai.model", versions: (1.0, 1.6), module: "ai", func: "", packages: &["httpx"], extra: none, check: check_model },
+    Converter { op: "ai.memory.buffer", versions: (1.0, 1.4), module: "ai", func: "", packages: &[], extra: none, check: ok },
     Converter {
         op: "ai.parser.structured",
         versions: (1.0, 1.3),
@@ -546,4 +593,37 @@ mod tests {
             }
         }
     }
+}
+
+/// What the compiler can convert, per n8n node type: the coverage that `n8n2py coverage`
+/// prints and `tools/n8n_sync.py` compares with the latest n8n release.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Coverage {
+    pub n8n_type: String,
+    pub op: String,
+    /// Inclusive typeVersion range with a converter; None = recognised but not converted.
+    pub versions: Option<(f64, f64)>,
+}
+
+pub fn coverage() -> Vec<Coverage> {
+    use crate::frontend::catalog::{AI_CATALOG, AI_PACKAGE, CATALOG};
+    use crate::ir::builder::{ai_op_for, op_for};
+    let mut out = vec![];
+    let all = CATALOG.iter().map(|s| (format!("n8n-nodes-base.{}", s.short_type), op_for(s.short_type), s));
+    let ai = AI_CATALOG.iter().map(|s| (format!("{AI_PACKAGE}.{}", s.short_type), ai_op_for(s.short_type), s));
+    for (t, op, spec) in all.chain(ai) {
+        let Some((_, op)) = op else { continue };
+        let convs: Vec<&Converter> = REGISTRY.iter().filter(|c| c.op == op).collect();
+        let versions = if convs.is_empty() {
+            None
+        } else {
+            // Converters can be shared by several node types (all chat models): clamp to this type's catalog range.
+            let lo = convs.iter().map(|c| c.versions.0).fold(f64::MAX, f64::min).max(spec.min_version);
+            let hi = convs.iter().map(|c| c.versions.1).fold(0.0, f64::max).min(spec.max_version);
+            (lo <= hi).then_some((lo, hi))
+        };
+        out.push(Coverage { n8n_type: t, op: op.to_string(), versions });
+    }
+    out.sort_by(|a, b| a.n8n_type.cmp(&b.n8n_type));
+    out
 }

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import json
 import math
 from typing import Any, Callable
@@ -82,6 +83,32 @@ def _convert(v: Any, typ: str, name: str, ignore_errors: bool) -> Any:
     return v
 
 
+def _assign(v: Any, typ: str, name: str, ignore: bool, version: float) -> Any:
+    """n8n Set v3 `validateEntry`: 3.2+ keeps null/undefined as null for every type; 3.1 rejects
+    them for strings; `dateTime` values are parsed (3.5+ serialises them to JSON-safe ISO
+    strings, which is also how they leave the node in earlier versions)."""
+    if version >= 3.2 and (v is None or v is U):
+        return None
+    if version > 3 and typ in ("string", "stringValue") and (v is None or v is U):
+        if ignore:
+            return None
+        raise JSError(f"'{name}' expects a string but we got {'null' if v is None else 'undefined'}")
+    if typ == "dateTime":
+        from ..jsobjects import DateTime, _parse_date
+
+        if isinstance(v, DateTime):
+            return v.toISO()
+        try:
+            return _parse_date(v).toISO()
+        except Unsupported:
+            if ignore:
+                return v
+            if isinstance(v, str):
+                raise Unsupported(f"Edit Fields: date '{v}' is not ISO 8601 (other formats n8n accepts are not implemented)") from None
+            raise JSError(f"'{name}' expects a dateTime but we got {to_str(v)}") from None
+    return _convert(v, typ, name, ignore)
+
+
 async def set_(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
     out: list[Item] = []
     opts = params.get("options") or {}
@@ -109,7 +136,7 @@ async def set_(ctx: NodeContext, inputs: Outputs, params: dict, version: float) 
                     name = to_str(ctx.resolve(row.get("name", ""), it, i))
                     val = ctx.resolve(row.get("value"), it, i)
                     typ = row.get("type", "string")
-                    set_path(base, name, to_json_value(_convert(val, typ, name, ignore)), dot)
+                    set_path(base, name, to_json_value(_assign(val, typ, name, ignore, version)), dot)
             else:
                 raise Unsupported(f"Edit Fields mode '{mode}'")
         else:
@@ -156,33 +183,89 @@ def _included(ctx: NodeContext, params: dict, it: Item, i: int, include: str) ->
 
 
 async def split_out(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
+    """Split Out 1.0/1.1, following n8n's SplitOut.node.ts.
+
+    A field that is missing yields no items for that input item (n8n only adds a hint).
+    1.1: destination field names are paths (`a.b`) unless "Disable Dot Notation" is on."""
     out: list[Item] = []
     for i, it in enumerate(inputs[0]):
-        fields = [f.strip() for f in to_str(ctx.param(params, "fieldToSplitOut", it, i, "")).split(",") if f.strip()]
-        include = ctx.param(params, "include", it, i, "noOtherFields")
-        dest = to_str(ctx.param(params, "options.destinationFieldName", it, i, ""))
+        raw = ctx.param(params, "fieldToSplitOut", it, i, "")
+        names = raw if isinstance(raw, list) else to_str(raw).split(",")
+        fields = [re.sub(r"^\$json\.", "", to_str(f).strip()) for f in names if to_str(f).strip()]
         if not fields:
-            raise JSError("No field to split out was specified")
-        values = []
-        for f in fields:
-            v = get_path(it.json, f)
-            if v is U:
-                raise JSError(f"The field '{f}' wasn't found in input item {i}")
-            values.append(v)
-        rows = values[0] if isinstance(values[0], list) else ([values[0]] if not isinstance(values[0], dict) else [values[0]])
-        for row in rows:
+            raise JSError("No fields specified")
+        opts = ctx.param(params, "options", it, i, {}) or {}
+        no_dot = truthy(opts.get("disableDotNotation", False))
+        dests = [d.strip() for d in to_str(opts.get("destinationFieldName", "") or "").split(",") if d.strip()]
+        if dests and len(dests) != len(fields):
+            raise JSError("If multiple fields to split out are given, the same number of destination fields must be given")
+        paths = version >= 1.1 and not no_dot and bool(dests)
+        include = ctx.param(params, "include", it, i, "noOtherFields")
+        multi = len(fields) > 1
+        rows: list[dict] = []
+        binaries: list[dict] = []
+        writes: list[list[tuple[str, Any]]] = []
+
+        def put(idx: int, field: str, value: Any) -> None:
+            if paths:
+                while len(writes) <= idx:
+                    writes.append([])
+                writes[idx].append((field, copy.deepcopy(value)))
+            else:
+                rows[idx][field] = value
+
+        for k, f in enumerate(fields):
+            dest = dests[k] if k < len(dests) else ""
+            name = dest or f
+            if f == "$binary":
+                entity: Any = [{key: v} for key, v in (it.binary or {}).items()]
+            else:
+                entity = get_path(it.json, f) if not no_dot else it.json.get(f, U)
+                if entity is U:
+                    entity = []
+                if not isinstance(entity, (dict, list)) or entity is None:
+                    entity = [entity]
+                if isinstance(entity, dict):
+                    entity = list(entity.values())
+            for idx, element in enumerate(entity):
+                while len(rows) <= idx:
+                    rows.append({})
+                    binaries.append({})
+                if f == "$binary":
+                    binaries[idx].update(element)
+                    continue
+                if isinstance(element, dict) and include == "noOtherFields" and dest == "" and not multi:
+                    rows[idx].update(element)
+                else:
+                    put(idx, name, element)
+        for idx, row in enumerate(rows):
+            data = row
             if include == "allOtherFields":
-                base = {k: v for k, v in it.json.items() if k not in fields}
+                base = copy.deepcopy(it.json)
+                for f in fields:
+                    if no_dot or "." not in f:
+                        base.pop(f, None)
+                    else:
+                        parent = get_path(base, f.rsplit(".", 1)[0])
+                        if isinstance(parent, dict):
+                            parent.pop(f.rsplit(".", 1)[1], None)
+                data = {**base, **row}
             elif include == "selectedOtherFields":
-                keep = [x.strip() for x in to_str(ctx.param(params, "fieldsToInclude", it, i, "")).split(",") if x.strip()]
-                base = {k: it.json[k] for k in keep if k in it.json}
-            else:
-                base = {}
-            if isinstance(row, dict) and not dest:
-                base.update(row)
-            else:
-                base[dest or fields[0].split(".")[-1]] = row
-            out.append(ctx.new_item(base, it))
+                raw_keep = ctx.param(params, "fieldsToInclude", it, i, "")
+                keep = [to_str(x).strip() for x in (raw_keep if isinstance(raw_keep, list) else to_str(raw_keep).split(",")) if to_str(x).strip()]
+                if not keep:
+                    raise JSError("No fields specified")
+                for k in keep:
+                    v = it.json.get(k, U) if no_dot else get_path(it.json, k)
+                    if v is not U:  # n8n sets `undefined`, which JSON output drops
+                        row[k] = v
+                data = row
+            if idx < len(writes) and writes[idx]:
+                data = copy.deepcopy(data)
+                for field, value in writes[idx]:
+                    set_path(data, field, value, True)
+            binary = binaries[idx] or (it.binary if truthy(opts.get("includeBinary", False)) and it.binary else None)
+            out.append(Item(data, binary or None, ctx.spec.name, it))
     return [out]
 
 

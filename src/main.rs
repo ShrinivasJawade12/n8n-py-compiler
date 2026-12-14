@@ -51,6 +51,12 @@ enum Cmd {
         #[arg(long = "skip-pass")]
         skip_pass: Vec<String>,
     },
+    /// List the n8n node types and versions this compiler converts (used by tools/n8n_sync.py)
+    Coverage {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the local web UI on 127.0.0.1 and open it in the browser
     Ui {
         /// Port to listen on (0 = any free port)
@@ -71,7 +77,24 @@ fn main() -> ExitCode {
             compile(&workflow, &out, no_opt, skip_pass, no_validate, allow_stubs, max_repairs)
         }
         Cmd::Ui { port, no_browser } => ui(port, no_browser),
+        Cmd::Coverage { json } => coverage(json),
     }
+}
+
+fn coverage(json: bool) -> ExitCode {
+    let cov = n8n2py::backend::converters::coverage();
+    if json {
+        let doc = serde_json::json!({"n8n2py": n8n2py::VERSION, "ir": n8n2py::IR_VERSION, "nodes": cov});
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    } else {
+        for c in &cov {
+            match c.versions {
+                Some((a, b)) => println!("{:<70} {a}-{b}", c.n8n_type),
+                None => println!("{:<70} recognised, not converted", c.n8n_type),
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn ui(port: u16, no_browser: bool) -> ExitCode {

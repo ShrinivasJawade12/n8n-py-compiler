@@ -626,6 +626,19 @@ def _smtp_send(cred: dict, msg: EmailMessage, insecure: bool, rcpt: list[str]) -
 # ----------------------------------------------------------------------------- Slack
 
 
+def _slack_attribution(ctx: NodeContext) -> str:
+    """n8n appends a link to the workflow in the n8n instance. After migration there is no
+    instance; the base URL and id come from N8N_BASE_URL / N8N_WORKFLOW_ID (n8n defaults)."""
+    import os
+    from urllib.parse import quote
+
+    base = os.environ.get("N8N_BASE_URL", "http://localhost:5678/")
+    base = base if base.endswith("/") else base + "/"
+    wid = os.environ.get("N8N_WORKFLOW_ID", ctx.ex.workflow.meta.get("id", "") if hasattr(ctx.ex.workflow, "meta") else "")
+    return (f"_Automated with this <{base}workflow/{wid}?utm_source=n8n-internal&utm_medium=powered_by&utm_campaign="
+            f"{quote('n8n-nodes-base.slack', safe='')}|n8n workflow>_")
+
+
 async def slack(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
     out: list[Item] = []
     cred = _cred(ctx)
@@ -644,8 +657,11 @@ async def slack(ctx: NodeContext, inputs: Outputs, params: dict, version: float)
                     raise Unsupported(f"Slack message type '{mtype}'")
             else:
                 channel = to_str(ctx.param(params, "channel", it, i, ""))
-            body: dict[str, Any] = {"channel": channel, "text": to_str(ctx.param(params, "text", it, i, ""))}
             other = to_json_value(ctx.param(params, "otherOptions", it, i, {}) or {})
+            text = to_str(ctx.param(params, "text", it, i, ""))
+            if version >= 2 and other.pop("includeLinkToWorkflow", version >= 2.1):
+                text += "\n" + _slack_attribution(ctx)
+            body: dict[str, Any] = {"channel": channel, "text": text}
             for k in ("unfurl_links", "unfurl_media", "mrkdwn", "thread_ts", "link_names"):
                 if k in other:
                     body[k] = other[k]

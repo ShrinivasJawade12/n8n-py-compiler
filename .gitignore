@@ -9,3 +9,4 @@ web/dist/
 .env
 target/
 *.egg-info/
+.n8n_sync_cache/
