@@ -27,6 +27,9 @@ enum Cmd {
         /// Generate NotImplementedError stubs for unsupported nodes instead of failing
         #[arg(long)]
         allow_stubs: bool,
+        /// Maximum rule-based repair attempts after a failed validation (0 = off)
+        #[arg(long, default_value_t = 2)]
+        max_repairs: usize,
     },
     /// Run the frontend and print diagnostics (and a structure summary)
     Analyze {
@@ -57,8 +60,8 @@ fn main() -> ExitCode {
     let name = match cli.command.unwrap_or(Cmd::Ui) {
         Cmd::Analyze { workflow, json } => return analyze(&workflow, json),
         Cmd::Ir { workflow, out, no_opt, skip_pass } => return emit_ir(&workflow, out.as_deref(), no_opt, skip_pass),
-        Cmd::Compile { workflow, out, no_opt, skip_pass, no_validate, allow_stubs } => {
-            return compile(&workflow, &out, no_opt, skip_pass, no_validate, allow_stubs)
+        Cmd::Compile { workflow, out, no_opt, skip_pass, no_validate, allow_stubs, max_repairs } => {
+            return compile(&workflow, &out, no_opt, skip_pass, no_validate, allow_stubs, max_repairs)
         }
         Cmd::Ui => "ui",
     };
@@ -199,7 +202,7 @@ fn emit_ir(path: &str, out: Option<&str>, no_opt: bool, skip: Vec<String>) -> Ex
     }
 }
 
-fn compile(path: &str, out: &str, no_opt: bool, skip: Vec<String>, no_validate: bool, allow_stubs: bool) -> ExitCode {
+fn compile(path: &str, out: &str, no_opt: bool, skip: Vec<String>, no_validate: bool, allow_stubs: bool, max_repairs: usize) -> ExitCode {
     use n8n2py::pipeline::{compile_to_dir, CompileOptions, MigrationStatus};
     let src = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -210,8 +213,9 @@ fn compile(path: &str, out: &str, no_opt: bool, skip: Vec<String>, no_validate: 
     };
     let opts = CompileOptions {
         opt: n8n2py::optimize::OptOptions { enabled: !no_opt, skip: skip.into_iter().collect() },
-        backend: n8n2py::backend::BackendOptions { allow_stubs },
+        backend: n8n2py::backend::BackendOptions { allow_stubs, ..Default::default() },
         validate: !no_validate,
+        max_repairs,
     };
     let outcome = match compile_to_dir(&src, std::path::Path::new(out), &opts) {
         Ok(o) => o,
@@ -235,6 +239,17 @@ fn compile(path: &str, out: &str, no_opt: bool, skip: Vec<String>, no_validate: 
         for c in checks {
             let detail = c["detail"].as_str().unwrap_or("").lines().last().unwrap_or("");
             println!("check    : {:<14} {:<10} {}", c["name"].as_str().unwrap_or(""), c["status"].as_str().unwrap_or(""), detail);
+        }
+    }
+    if let Some(h) = outcome.report["correction_history"].as_array() {
+        for a in h {
+            println!(
+                "repair   : #{} {} -> {} ({})",
+                a["attempt"],
+                a["rule"].as_str().unwrap_or(""),
+                a["change"].as_str().unwrap_or(""),
+                if a["resolved"] == true { "resolved the failure" } else { "did not resolve it" }
+            );
         }
     }
     let status = serde_json::to_value(outcome.status).ok().and_then(|v| v.as_str().map(str::to_uppercase)).unwrap_or_default();

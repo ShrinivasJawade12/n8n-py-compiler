@@ -1,0 +1,1 @@
+return [{json: {r: Math.round(2.5), r2: Math.round(-2.5), f: Math.floor(-1.5), mx: Math.max(...[3, 9, 1]), mn: Math.min(), abs: Math.abs(-3), tr: Math.trunc(-4.7), pw: Math.pow(2, 0.5).toFixed(3), n: Number("12.5"), ni: Number.isInteger(5.0), nan: isNaN("x"), pf: parseFloat("3.14abc")}}]

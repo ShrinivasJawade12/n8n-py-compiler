@@ -1,0 +1,1 @@
+return [{json: {k: Object.keys({b: 1, a: 2, 1: 3, 0: 4}), hex: (255).toString(16), bin: (12.5).toString(2), big: String(123456789012345680000), tf: (1e21).toFixed(2), r: Math.round(0.49999999999999994), r2: Math.round(-0.5), p: (123.456).toPrecision(4), p2: (0.000012345).toPrecision(2), p3: (123456).toPrecision(2), has: (1).toPrecision ? 1 : 0}}]

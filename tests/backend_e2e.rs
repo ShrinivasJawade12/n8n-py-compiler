@@ -13,7 +13,7 @@ fn fixture(name: &str) -> String {
 }
 
 fn opts(validate: bool, stubs: bool) -> CompileOptions {
-    CompileOptions { opt: OptOptions::on(), backend: BackendOptions { allow_stubs: stubs }, validate }
+    CompileOptions { opt: OptOptions::on(), backend: BackendOptions { allow_stubs: stubs, ..Default::default() }, validate, max_repairs: 2 }
 }
 
 fn dir(name: &str) -> PathBuf {
@@ -193,4 +193,65 @@ fn runtime_unit_tests_pass() {
     };
     let o = Command::new(&py).args(["-m", "pytest", "-q", "-p", "no:cacheprovider", "runtime_py/tests"]).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+}
+
+// ------------------------------------------------------------------ Phase 7
+
+fn compile_fixture(path: &str, o: &CompileOptions, tag: &str) -> (n8n2py::pipeline::Outcome, std::path::PathBuf) {
+    let src = std::fs::read_to_string(path).unwrap();
+    let out = std::env::temp_dir().join(format!("n8n2py-e2e-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    (n8n2py::pipeline::compile_to_dir(&src, &out, o).unwrap(), out)
+}
+
+#[test]
+fn repair_loop_stubs_a_failing_node_only_when_allowed() {
+    if n8n2py::validate::find_python().is_none() {
+        return;
+    }
+    let (strict, d1) = compile_fixture("tests/fixtures/repair/failing_code_node.json", &opts(true, false), "repair-strict");
+    assert_eq!(strict.status, n8n2py::pipeline::MigrationStatus::Failed, "{}", strict.report["validation"]);
+    let hist = strict.report["correction_history"].as_array().unwrap();
+    assert!(hist.iter().all(|a| a["rule"] != "stub_failing_nodes"), "stubs must not be used without --allow-stubs");
+    let (lenient, d2) = compile_fixture("tests/fixtures/repair/failing_code_node.json", &opts(true, true), "repair-stubs");
+    assert_eq!(lenient.status, n8n2py::pipeline::MigrationStatus::Partial, "{}", lenient.report);
+    let hist = lenient.report["correction_history"].as_array().unwrap();
+    assert!(hist.iter().any(|a| a["rule"] == "stub_failing_nodes" && a["resolved"] == true), "{hist:?}");
+    let _ = (std::fs::remove_dir_all(d1), std::fs::remove_dir_all(d2));
+}
+
+#[test]
+fn secrets_never_reach_generated_files() {
+    let (o, dir) = compile_fixture("tests/fixtures/repair/secret_header.json", &opts(false, false), "secrets");
+    let c = o.report["validation"].as_array().unwrap().iter().find(|c| c["name"] == "no_secrets").cloned().unwrap();
+    assert_eq!(c["status"], "passed", "{c}");
+    assert!(c["detail"].as_str().unwrap().starts_with('3') || c["detail"].as_str().unwrap().contains("value(s)"));
+    for e in walk(&dir) {
+        let text = std::fs::read_to_string(&e).unwrap_or_default();
+        assert!(!text.contains("sk-test-1234567890") && !text.contains("k9f8e7d6c5b4a3"), "secret in {}", e.display());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut v = vec![];
+    for e in std::fs::read_dir(d).unwrap().flatten() {
+        if e.path().is_dir() {
+            v.extend(walk(&e.path()));
+        } else {
+            v.push(e.path());
+        }
+    }
+    v
+}
+
+#[test]
+fn branch_cases_cover_if_and_switch() {
+    let src = std::fs::read_to_string("tests/fixtures/workflows/03_schedule_http_switch.json").unwrap();
+    let (ir, g, _, _) = n8n2py::pipeline::compile(&src, &opts(false, false)).unwrap();
+    let fx: serde_json::Value = serde_json::from_str(&g.files["tests/fixtures.json"]).unwrap();
+    let cases = fx["branch_cases"].as_array().unwrap();
+    let outputs: Vec<i64> = cases.iter().map(|c| c["output"].as_i64().unwrap()).collect();
+    assert_eq!(outputs, vec![2, 0, 1], "fallback, rule 0, rule 1: {cases:?}");
+    assert!(ir.nodes.iter().any(|n| n.op == "flow.switch"));
 }

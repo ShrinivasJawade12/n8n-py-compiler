@@ -98,7 +98,7 @@ fn is_ident_start(c: char) -> bool {
 
 /// Decode one escape sequence after a backslash (JS string / template "cooked" value).
 /// `Ok(None)` = line continuation (produces nothing).
-fn read_escape(chars: &[(usize, char)], i: &mut usize) -> Result<Option<char>, &'static str> {
+pub(crate) fn read_escape(chars: &[(usize, char)], i: &mut usize) -> Result<Option<char>, &'static str> {
     let Some(&(_, e)) = chars.get(*i) else { return Err("bad escape") };
     *i += 1;
     let hex = |i: &mut usize, n: usize| -> Result<u32, &'static str> {

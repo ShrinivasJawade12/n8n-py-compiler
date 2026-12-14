@@ -7,7 +7,11 @@ from typing import Any
 from ..engine import NodeContext
 from ..items import Item
 from ..jsvalues import U, JSError, Unsupported, to_num, to_str, truthy
-from .conditions import filter_matches, legacy_if_matches
+from .conditions import filter_matches, legacy_compare, legacy_if_matches
+
+
+class StopAndError(JSError):
+    """Raised by the Stop and Error node."""
 
 Outputs = list[list[Item]]
 
@@ -74,10 +78,8 @@ async def merge(ctx: NodeContext, inputs: Outputs, params: dict, version: float)
     ins = inputs + [[]] * max(0, 2 - len(inputs))
     if mode == "append":
         return [[_pass(ctx, it) for items in ins for it in items]]
-    if version < 3 and mode == "passThrough":
-        out = ctx.param(params, "output", default="input1")
-        src = ins[0] if out == "input1" else ins[1]
-        return [[_pass(ctx, it) for it in src]]
+    if version < 3:
+        return await _merge_v2(ctx, ins, params, mode)
     if mode == "chooseBranch":
         which = ctx.param(params, "chooseBranchMode", default="waitForAll")
         if which != "waitForAll":
@@ -114,6 +116,23 @@ async def merge(ctx: NodeContext, inputs: Outputs, params: dict, version: float)
                         out.append(ctx.new_item({**a.json, **b.json}, a))
             return [out]
     raise Unsupported(f"Merge mode '{mode}' (version {version})")
+
+
+async def _merge_v2(ctx: NodeContext, ins: Outputs, params: dict, mode: str) -> Outputs:
+    """Merge v2 / v2.1: combine (mergeByFields | mergeByPosition | multiplex) and chooseBranch."""
+    if mode == "chooseBranch":
+        out = ctx.param(params, "output", default="input1")
+        if out == "empty":
+            return [[ctx.new_item({}, None)]]
+        return [[_pass(ctx, it) for it in (ins[0] if out == "input1" else ins[1])]]
+    if mode != "combine":
+        raise Unsupported(f"Merge v2 mode '{mode}'")
+    how = ctx.param(params, "combinationMode", default="mergeByFields")
+    by = {"mergeByFields": "combineByFields", "mergeByPosition": "combineByPosition", "multiplex": "combineAll"}.get(how)
+    if by is None:
+        raise Unsupported(f"Merge v2 combination mode '{how}'")
+    v3 = dict(params, mode=by, advanced=True)
+    return await merge(ctx, ins, v3, 3)
 
 
 def _match_fields(ctx: NodeContext, params: dict) -> list[tuple[str, str]]:
@@ -172,3 +191,111 @@ async def noop(ctx: NodeContext, inputs: Outputs, params: dict, version: float) 
 
 def _unused(*_: Any) -> None:
     return None
+
+
+async def merge_v1(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
+    """Merge v1 (legacy modes)."""
+    mode = ctx.param(params, "mode", default="append")
+    a, b = (inputs + [[], []])[:2]
+    if mode == "append":
+        return [[_pass(ctx, it) for it in a + b]]
+    if mode == "passThrough":
+        out = ctx.param(params, "output", default="input1")
+        return [[_pass(ctx, it) for it in (a if out == "input1" else b)]]
+    if mode == "wait":
+        return [[ctx.new_item({}, None)]]
+    if mode == "multiplex":
+        return [[ctx.new_item({**x.json, **y.json}, x) for x in a for y in b]]
+    if mode == "mergeByIndex":
+        join = ctx.param(params, "join", default="left")
+        n = {"inner": min(len(a), len(b)), "left": len(a), "outer": max(len(a), len(b))}[join]
+        out = []
+        for k in range(n):
+            x = a[k] if k < len(a) else None
+            y = b[k] if k < len(b) else None
+            out.append(ctx.new_item({**(x.json if x else {}), **(y.json if y else {})}, x or y))
+        return [out]
+    p1 = to_str(ctx.param(params, "propertyName1", default=""))
+    p2 = to_str(ctx.param(params, "propertyName2", default=""))
+    from .data import get_path
+
+    def key(it: Item, p: str) -> Any:
+        v = get_path(it.json, p)
+        return None if v is U else json_key(v)
+
+    keys2 = {}
+    for y in b:
+        k = key(y, p2)
+        if k is not None:
+            keys2.setdefault(k, y)
+    if mode in ("keepKeyMatches", "removeKeyMatches"):
+        keep = mode == "keepKeyMatches"
+        return [[_pass(ctx, x) for x in a if (key(x, p1) in keys2) == keep]]
+    if mode == "mergeByKey":
+        overwrite = ctx.param(params, "overwrite", default="always")
+        out = []
+        for x in a:
+            y = keys2.get(key(x, p1))
+            merged = dict(x.json)
+            if y is not None:
+                for k2, v in y.json.items():
+                    if overwrite == "always" or (overwrite == "undefined" and k2 not in merged) or (
+                        overwrite == "blank" and merged.get(k2) in (None, "", U)
+                    ):
+                        merged[k2] = v
+            out.append(ctx.new_item(merged, x))
+        return [out]
+    raise Unsupported(f"Merge v1 mode '{mode}'")
+
+
+def json_key(v: Any) -> Any:
+    import json
+
+    return json.dumps(v, sort_keys=True) if isinstance(v, (dict, list)) else (v if not isinstance(v, float) or not v.is_integer() else int(v))
+
+
+async def switch_v1(ctx: NodeContext, inputs: Outputs, params: dict, version: float, n_outputs: int) -> Outputs:
+    """Switch v1: one value compared against rules; first matching rule wins."""
+    outs: Outputs = [[] for _ in range(n_outputs)]
+    mode = ctx.param(params, "mode", default="rules")
+    for i, it in enumerate(inputs[0]):
+        if mode == "expression":
+            k = to_num(ctx.param(params, "output", it, i))
+            if not (isinstance(k, (int, float)) and float(k).is_integer() and 0 <= k < n_outputs):
+                raise JSError(f"The output {to_str(k)} is not allowed. It has to be between 0 and {n_outputs - 1}!")
+            outs[int(k)].append(_pass(ctx, it))
+            continue
+        typ = ctx.param(params, "dataType", it, i, "number")
+        value1 = ctx.param(params, "value1", it, i, U)
+        matched = False
+        for rule in (params.get("rules") or {}).get("rules") or []:
+            op = ctx.resolve(rule.get("operation", "equal"), it, i)
+            value2 = ctx.resolve(rule.get("value2", U), it, i)
+            if legacy_compare(typ, op, value1, value2):
+                k = int(to_num(ctx.resolve(rule.get("output", 0), it, i)))
+                if not 0 <= k < n_outputs:
+                    raise JSError(f"Switch rule output {k} does not exist")
+                outs[k].append(_pass(ctx, it))
+                matched = True
+                break
+        if not matched:
+            fb = int(to_num(ctx.param(params, "fallbackOutput", it, i, -1)))
+            if 0 <= fb < n_outputs:
+                outs[fb].append(_pass(ctx, it))
+    return outs
+
+
+async def stop_and_error(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
+    first = inputs[0][0] if inputs and inputs[0] else None
+    if ctx.param(params, "errorType", first, 0, "errorMessage") == "errorObject":
+        obj = ctx.param(params, "errorObject", first, 0, "{}")
+        if isinstance(obj, str):
+            import json
+
+            try:
+                obj = json.loads(obj)
+            except ValueError:
+                obj = {"message": obj}
+        msg = to_str(obj.get("message", "Error")) if isinstance(obj, dict) else to_str(obj)
+        raise StopAndError(msg)
+    raise StopAndError(to_str(ctx.param(params, "errorMessage", first, 0, "")))

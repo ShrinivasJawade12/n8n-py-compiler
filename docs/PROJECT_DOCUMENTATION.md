@@ -437,17 +437,20 @@ node is "converted" only when a converter accepts its version *and* its modes.
 | trigger.manual | 1 | |
 | trigger.webhook | 1–2.1 | path must be constant; `onReceived`/`lastNode` responses |
 | trigger.schedule | 1–1.2 | constant rule |
-| http.request | 3–4.2 | generic auth types only |
+| http.request | 3–4.2 | generic auth types, and predefined `httpHeaderAuth` / `httpBasicAuth` / `httpQueryAuth` / `httpBearerAuth` |
 | flow.if | 1–2.2 | |
+| flow.switch | 1 | v1: one value against rules, first match wins, fallback output |
 | flow.switch | 3–3.2 | rules / expression |
 | data.set | 1–3.4 | manual / raw |
 | data.code | 1–2 | JavaScript `return <expr>;` (Phase 5 subset) |
-| flow.merge | 2–3.1 | see modes above |
+| flow.merge | 1 | v1 modes: append, passThrough, wait, multiplex, mergeByIndex, mergeByKey, keep/removeKeyMatches |
+| flow.merge | 2–3.1 | see modes above (v2 `combine` maps onto the v3 combine modes) |
 | flow.loop | 3 | |
 | data.split_out | 1 | |
 | flow.filter | 2–2.2 | |
 | flow.wait | 1–1.1 | time-based only |
 | flow.noop | 1 | |
+| flow.stop_and_error | 1 | message or error object; generated tests treat it as the workflow's designed outcome |
 
 ### 9.5 Generator (`backend/mod.rs`, `values.rs`, `runtime_files.rs`)
 - **Value lowering:** constants become Python literals; expressions become
@@ -774,3 +777,114 @@ python main.py run
 - Bump `IR_VERSION` in `lib.rs`.
 - For a breaking change, add a step in `ir/migrations.rs`.
 - Update the validator, and update ADR-007 or add a new ADR.
+
+
+## Addendum (2026-12-14): gaps closed and accuracy survey
+
+- **Added converters:** Stop and Error; Switch v1; Merge v1 and v2 modes; HTTP predefined credential types.
+- **Results:** on the 24 workflows from c4snipes/n8n-transpiler, 21 now succeed (previously 9).
+  See `docs/reviews/2026-12-14-vs-c4snipes-n8n-transpiler.md`.
+- **Honesty fix:** any error diagnostic in the source workflow (e.g. a connection to a node that does
+  not exist) now caps the status at `partial`. The report also says how many source nodes are not
+  in the generated code.
+- **Accuracy benchmark:** `examples/corpus_survey.rs` compiles a folder of real workflows and ranks
+  the blockers. On the 600 most-viewed public n8n templates, 5 (0.8%) convert fully today.
+  The largest blockers are Code-node JavaScript statements (34% of templates), AI nodes and SaaS
+  integrations. The prioritised plan is in `docs/reviews/2026-12-14-corpus-survey.md`.
+
+
+---
+
+## Addendum: Phase 6 — Code-node JavaScript translator (2026-12-14)
+
+**What:** Code nodes with full JavaScript (variables, if/else, all loop kinds, switch,
+functions and closures, destructuring, spread, try/catch/throw, async/await, regex) are now
+translated to Python. Design and reasons: `docs/decisions/ADR-010-code-node-translator.md`.
+
+**Why this way:** a real parser plus a statement translator (not regex or text substitution)
+keeps JavaScript's scoping, coercion and error behaviour; the runtime reproduces JS
+semantics instead of using Python's, because Python's `+`, `==`, truthiness, sorting and
+regex rules differ from JavaScript's.
+
+**New files:** `src/jsxlate/{lexer,ast,parser,translate}.rs`, `runtime_py/runtime/jsbuiltins.py`,
+`tools/differential/` (Node.js vs Python comparison), `tests/code_translation.rs`,
+`tests/fixtures/code_snippets/` (22 snippets), `examples/js_survey.rs`.
+
+**Results:**
+
+| Measure | Before | After |
+|---|---|---|
+| Real Code-node snippets translated (617) | single `return` only | 583 (94.5%) |
+| Templates blocked by Code nodes (of 600) | 203 | no longer in the top blockers |
+| Templates fully convertible (of 600) | 5 (0.8%) | 7 (1.2%) |
+| Differential tests vs Node.js | — | 22/22 identical |
+| Rust tests | 78 | 97 |
+
+The fully-convertible rate moved only a little because most templates that used Code nodes
+also use AI, Google, Telegram or other integration nodes, which are still blocked.
+
+**Limitations:** see ADR-010 (UTC local time, timers do not wait, `this.helpers` and
+`$getWorkflowStaticData` refused, Python-language Code nodes refused). The downloaded
+corpus snippets are translated and compiled but not executed.
+
+**Next (Phase 7):** sandboxed validation, generated tests from IF/Switch conditions,
+optional comparison against a real n8n run, and the rule-based repair loop.
+
+
+---
+
+## Addendum: full review after Phase 6 (2026-12-14)
+
+An independent reviewer ran 213 probe snippets through Node.js and the translated Python.
+16 defects were found and **all fixed**, each with a regression snippet in
+`tests/fixtures/code_snippets/` (now 27, all identical to Node.js):
+
+| # | Defect | Fix |
+|---|---|---|
+| 1 | Closures in `for (let i…; i++)` all saw the last value | loop-declared variables updated only by the loop header are captured per iteration |
+| 2 | `["1","2"].map(parseInt)` crashed | native callbacks receive only the arguments they accept; `parseInt` radix 0 = 10 |
+| 3 | `NaN`/`Infinity` positions crashed (`slice(0, Infinity)`) | ToIntegerOrInfinity everywhere |
+| 4 | `indexOf`/`includes`/`startsWith`/`endsWith`/`lastIndexOf` ignored the position argument | implemented |
+| 5 | `Object.keys` order (integer keys first) | JS own-key order for keys/values/entries/for…in |
+| 6 | `toString(radix)` ignored | implemented (2–36) |
+| 7 | `localeCompare` used code-point order | ICU-like collation (accents/case secondary, lowercase first) |
+| 8 | `toFixed` at ≥ 1e21, NaN, Infinity | JS rules |
+| 9 | `trim` whitespace set | JS whitespace set (incl. NBSP, BOM) |
+| 11 | `(1).toPrecision` read as undefined | number methods readable; `toPrecision` implemented |
+| 12 | `"x".repeat(-1)` returned "" | RangeError |
+| 13 | large integral floats printed all digits | shortest round-trip digits |
+| 14 | `Math.round(0.49999999999999994)` | exact rounding |
+| 15 | global replace with empty matches | JavaScript's global-matching rules |
+| 16 | differential harness mojibake | UTF-8 output |
+
+Known and documented, not fixed: string indices are code points, not UTF-16 units, for
+characters outside the BMP (emoji); a loop-body `let` that is reassigned after a closure
+captures it.
+
+## Addendum: Phase 7 — validation, sandbox, repair (2026-12-14)
+
+Design: `docs/decisions/ADR-011-validation-sandbox-repair.md`.
+
+- **Sandbox:** working copy, scrubbed environment, network/DNS/process guard, Windows Job
+  Object limits (1 GiB, 4 processes), time limit. New `sandbox` line in every report.
+- **Branch-coverage tests:** generated per IF/Filter/Switch node from its own conditions;
+  the expected branch is computed by the compiler, independently of the runtime.
+  Mutation check: breaking `>` in the runtime is caught.
+- **Secret scan:** `no_secrets` check on every compile.
+- **Repair loop:** `--max-repairs N` (default 2); rules `disable_optimizations` and (with
+  `--allow-stubs`) `stub_failing_nodes`; `correction_history` in the report.
+- **Placeholder input:** JavaScript errors on made-up trigger input → *unverified*.
+
+| Measure | Result |
+|---|---|
+| Rust tests | 102 passing (was 97) |
+| Python runtime tests | 29 passing |
+| Code snippets vs Node.js | 27/27 identical |
+| 29 known workflows (ours + c4snipes) | 25 success, 1 unverified, 3 blocked (unchanged; no regressions) |
+
+**Not done in Phase 7:** comparison against a real n8n execution (needs a running n8n and
+API access). It remains listed under `not_verified` in every report.
+
+**Next (Phase 8):** FastAPI-free local UI served by the Rust exe (`n8n2py ui`): upload,
+structure preview, compatibility report, live stage progress, code preview, test results,
+downloads.

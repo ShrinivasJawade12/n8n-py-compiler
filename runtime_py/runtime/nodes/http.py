@@ -30,13 +30,18 @@ def _pairs(ctx: NodeContext, params: dict, key: str, it: Item, i: int) -> list[t
     return out
 
 
-def _auth(ctx: NodeContext, params: dict, it: Item, i: int, headers: dict, query: list) -> Any:
+def _auth(ctx: NodeContext, params: dict, it: Item, i: int, headers: dict, query: list, predefined: str | None) -> Any:
     mode = ctx.param(params, "authentication", it, i, "none")
     if mode == "none":
         return None
-    if mode != "genericCredentialType":
-        raise Unsupported(f"HTTP Request authentication '{mode}' (predefined credential types are not supported yet)")
-    kind = ctx.param(params, "genericAuthType", it, i, "")
+    if mode == "predefinedCredentialType":
+        if not predefined:
+            raise Unsupported("HTTP Request predefined credential type")
+        kind = predefined  # resolved at compile time (nodeCredentialType or the attached credential)
+    elif mode == "genericCredentialType":
+        kind = ctx.param(params, "genericAuthType", it, i, "")
+    else:
+        raise Unsupported(f"HTTP Request authentication '{mode}'")
     if not ctx.spec.credentials:
         raise JSError(f"HTTP Request uses {kind} but no credential is attached")
     cred = ctx.credential(ctx.spec.credentials[0])
@@ -53,7 +58,7 @@ def _auth(ctx: NodeContext, params: dict, it: Item, i: int, headers: dict, query
     return None
 
 
-async def request(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
+async def request(ctx: NodeContext, inputs: Outputs, params: dict, version: float, predefined: str | None = None) -> Outputs:
     out: list[Item] = []
     opts = params.get("options") or {}
     transport = ctx.ex.http
@@ -75,7 +80,7 @@ async def request(ctx: NodeContext, inputs: Outputs, params: dict, version: floa
                 if ctx.param(params, "specifyHeaders", it, i, "keypair") != "keypair":
                     raise Unsupported("HTTP Request headers as JSON")
                 headers.update(_pairs(ctx, params, "headerParameters", it, i))
-            auth = _auth(ctx, params, it, i, headers, query)
+            auth = _auth(ctx, params, it, i, headers, query, predefined)
             kwargs: dict[str, Any] = {}
             if truthy(ctx.param(params, "sendBody", it, i, False)):
                 ct = ctx.param(params, "contentType", it, i, "json")

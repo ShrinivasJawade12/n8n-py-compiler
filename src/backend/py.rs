@@ -275,13 +275,44 @@ pub enum Stmt {
     FromImport(String, Vec<String>),
     Import(String),
     Assign(String, Py),
-    AsyncDef { name: String, params: Vec<String>, body: Vec<Stmt> },
-    Def { name: String, params: Vec<String>, body: Vec<Stmt> },
+    AsyncDef {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Stmt>,
+    },
+    Def {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Stmt>,
+    },
     Return(Py),
     Raise(Py),
     Expr(Py),
     Comment(String),
     Blank,
+    If {
+        test: Py,
+        body: Vec<Stmt>,
+        orelse: Vec<Stmt>,
+    },
+    While {
+        test: Py,
+        body: Vec<Stmt>,
+    },
+    For {
+        target: String,
+        iter: Py,
+        body: Vec<Stmt>,
+    },
+    /// `try` with an optional `except Exception as <name>` handler and a `finally` body.
+    Try {
+        body: Vec<Stmt>,
+        handler: Option<(String, Vec<Stmt>)>,
+        finalbody: Vec<Stmt>,
+    },
+    Break,
+    Continue,
+    Nonlocal(Vec<String>),
 }
 
 /// Render a module.
@@ -315,12 +346,7 @@ fn write_stmt(o: &mut String, st: &Stmt, ind: usize) {
         Stmt::AsyncDef { name, params, body } | Stmt::Def { name, params, body } => {
             let kw = if matches!(st, Stmt::AsyncDef { .. }) { "async def" } else { "def" };
             let _ = writeln!(o, "{pad}{kw} {name}({}):", params.join(", "));
-            if body.is_empty() {
-                let _ = writeln!(o, "{pad}    pass");
-            }
-            for b in body {
-                write_stmt(o, b, ind + 4);
-            }
+            write_body(o, body, ind);
         }
         Stmt::Return(v) => {
             let _ = writeln!(o, "{pad}return {}", v.pretty(ind + 7));
@@ -337,6 +363,66 @@ fn write_stmt(o: &mut String, st: &Stmt, ind: usize) {
             }
         }
         Stmt::Blank => o.push('\n'),
+        Stmt::If { test, body, orelse } => {
+            let _ = writeln!(o, "{pad}if {}:", test.pretty(ind + 3));
+            write_body(o, body, ind);
+            write_else(o, orelse, ind);
+        }
+        Stmt::While { test, body } => {
+            let _ = writeln!(o, "{pad}while {}:", test.pretty(ind + 6));
+            write_body(o, body, ind);
+        }
+        Stmt::For { target, iter, body } => {
+            let _ = writeln!(o, "{pad}for {target} in {}:", iter.pretty(ind + 8 + target.len()));
+            write_body(o, body, ind);
+        }
+        Stmt::Try { body, handler, finalbody } => {
+            let _ = writeln!(o, "{pad}try:");
+            write_body(o, body, ind);
+            if let Some((n, h)) = handler {
+                let _ = writeln!(o, "{pad}except Exception as {n}:");
+                write_body(o, h, ind);
+            }
+            if !finalbody.is_empty() || handler.is_none() {
+                let _ = writeln!(o, "{pad}finally:");
+                write_body(o, finalbody, ind);
+            }
+        }
+        Stmt::Break => {
+            let _ = writeln!(o, "{pad}break");
+        }
+        Stmt::Continue => {
+            let _ = writeln!(o, "{pad}continue");
+        }
+        Stmt::Nonlocal(names) => {
+            let _ = writeln!(o, "{pad}nonlocal {}", names.join(", "));
+        }
+    }
+}
+
+/// A block body; an empty body prints `pass`.
+fn write_body(o: &mut String, body: &[Stmt], ind: usize) {
+    if body.iter().all(|s| matches!(s, Stmt::Comment(_) | Stmt::Blank)) {
+        let _ = writeln!(o, "{}pass", " ".repeat(ind + 4));
+    }
+    for b in body {
+        write_stmt(o, b, ind + 4);
+    }
+}
+
+/// `else:` / `elif` chain (an `else` holding only an `if` prints as `elif`).
+fn write_else(o: &mut String, orelse: &[Stmt], ind: usize) {
+    if orelse.is_empty() {
+        return;
+    }
+    let pad = " ".repeat(ind);
+    if let [Stmt::If { test, body, orelse: rest }] = orelse {
+        let _ = writeln!(o, "{pad}elif {}:", test.pretty(ind + 5));
+        write_body(o, body, ind);
+        write_else(o, rest, ind);
+    } else {
+        let _ = writeln!(o, "{pad}else:");
+        write_body(o, orelse, ind);
     }
 }
 
@@ -354,6 +440,18 @@ mod tests {
         let l = Py::Lambda { params: vec![("v_x".into(), Some(name("J.U")))], rest: true, body: Box::new(Py::Not(Box::new(name("v_x")))) };
         assert_eq!(l.render(), "(lambda v_x=J.U, *_: (not v_x))");
         assert_eq!(Py::Tuple(vec![Py::Int(1)]).render(), "(1,)");
+    }
+
+    #[test]
+    fn control_flow_statements_print() {
+        let m = module(&[Stmt::If {
+            test: name("a"),
+            body: vec![],
+            orelse: vec![Stmt::If { test: name("b"), body: vec![Stmt::Break], orelse: vec![Stmt::Expr(name("c"))] }],
+        }]);
+        assert_eq!(m, "if a:\n    pass\nelif b:\n    break\nelse:\n    c\n");
+        let t = module(&[Stmt::Try { body: vec![Stmt::Continue], handler: Some(("_e1".into(), vec![])), finalbody: vec![] }]);
+        assert_eq!(t, "try:\n    continue\nexcept Exception as _e1:\n    pass\n");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 """Data nodes: Edit Fields (Set), Split Out, Code (compiled)."""
 from __future__ import annotations
 
+import copy
 import json
 import math
 from typing import Any, Callable
@@ -186,30 +187,46 @@ async def split_out(ctx: NodeContext, inputs: Outputs, params: dict, version: fl
 
 
 async def code(ctx: NodeContext, inputs: Outputs, params: dict, version: float, body: Callable[..., Any], mode: str) -> Outputs:
-    """Run a compiled Code-node body. `body(c)` returns what the JS code returned."""
+    """Run a translated Code-node body. `body(c)` is async and returns what the JS returned.
+
+    The code works on deep copies of the input items (as in n8n), so mutating `item.json`
+    never changes another node's output.
+    """
+    from ..context import ExprContext
+    from ..jsvalues import await_
+
+    originals = inputs[0] if inputs else []
+    items = [Item(copy.deepcopy(it.json), copy.deepcopy(it.binary), it.node, it.parent) for it in originals]
     out: list[Item] = []
-    items = inputs[0]
+
+    async def run_body(item: Item | None, i: int) -> Any:
+        return await await_(body(ExprContext(ctx.ex, ctx.spec.name, item, i, items)))
+
     if mode == "runOnceForEachItem":
         for i, it in enumerate(items):
-            r = body(ctx.expr_ctx(it, i))
+            r = await run_body(it, i)
             if r is U or r is None:
                 continue
-            if not isinstance(r, dict):
-                raise JSError("Code doesn't return an object")
-            out.append(_to_item(ctx, r, it))
+            if isinstance(r, list) or not isinstance(r, dict):
+                raise JSError("Code doesn't return a single object (an array was returned)" if isinstance(r, list) else "Code doesn't return an object")
+            out.append(_to_item(ctx, r, originals[i]))
         return [out]
-    r = body(ctx.expr_ctx(items[0] if items else None, 0))
+    r = await run_body(items[0] if items else None, 0)
     if r is U or r is None:
         return [[]]
     rows = r if isinstance(r, list) else [r]
     for k, row in enumerate(rows):
         if not isinstance(row, dict):
-            raise JSError("Code doesn't return items properly: please return an array of objects")
-        out.append(_to_item(ctx, row, items[k] if k < len(items) else (items[0] if len(items) == 1 else None)))
+            raise JSError("Code doesn't return items properly: please return an array of objects, one for each item you would like to output.")
+        out.append(_to_item(ctx, row, originals[k] if k < len(originals) else (originals[0] if len(originals) == 1 else None)))
     return [out]
 
 
 def _to_item(ctx: NodeContext, row: dict, parent: Item | None) -> Item:
-    if "json" in row and isinstance(row["json"], dict):
-        return Item(to_json_value(row["json"]), row.get("binary"), ctx.spec.name, parent)
+    """n8n normalises returned rows: `{json: {...}}` stays, a bare object is wrapped."""
+    if "json" in row:
+        if not isinstance(row["json"], dict):
+            raise JSError("A 'json' property isn't an object")
+        binary = row.get("binary")
+        return Item(to_json_value(row["json"]), to_json_value(binary) if isinstance(binary, dict) else None, ctx.spec.name, parent)
     return Item(to_json_value(row), None, ctx.spec.name, parent)

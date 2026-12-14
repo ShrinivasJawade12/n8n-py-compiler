@@ -13,7 +13,7 @@ fn run_all(src: &str) {
         let _ = n8n2py::analysis::run(&ir);
         if v.is_empty() {
             n8n2py::optimize::optimize(&mut ir, &n8n2py::optimize::OptOptions::on());
-            let g = n8n2py::backend::generate(&ir, &n8n2py::backend::BackendOptions { allow_stubs: true });
+            let g = n8n2py::backend::generate(&ir, &n8n2py::backend::BackendOptions { allow_stubs: true, ..Default::default() });
             assert!(g.files.contains_key("workflow/graph.py"));
             let _ = n8n2py::analysis::run(&ir);
             let j = n8n2py::ir::serialize::to_json(&ir);

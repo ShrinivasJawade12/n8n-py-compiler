@@ -16,6 +16,7 @@ const CORE: &[(&str, &str)] = &[
     rt!("__init__.py"),
     rt!("jsvalues.py"),
     rt!("jsobjects.py"),
+    rt!("jsbuiltins.py"),
     rt!("items.py"),
     rt!("params.py"),
     rt!("context.py"),

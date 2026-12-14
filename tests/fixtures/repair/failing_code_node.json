@@ -1,0 +1,79 @@
+{
+ "name": "Repair loop fixture: a Code node using a JavaScript method the runtime does not implement",
+ "nodes": [
+  {
+   "id": "t1",
+   "name": "Start",
+   "type": "n8n-nodes-base.manualTrigger",
+   "typeVersion": 1,
+   "position": [
+    0,
+    0
+   ],
+   "parameters": {}
+  },
+  {
+   "id": "c1",
+   "name": "Broken Code",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    200,
+    0
+   ],
+   "parameters": {
+    "jsCode": "const s = 'n8n';\nreturn [{json: {html: s.big()}}];"
+   }
+  },
+  {
+   "id": "s1",
+   "name": "After",
+   "type": "n8n-nodes-base.set",
+   "typeVersion": 3.4,
+   "position": [
+    400,
+    0
+   ],
+   "parameters": {
+    "assignments": {
+     "assignments": [
+      {
+       "id": "a",
+       "name": "ok",
+       "value": true,
+       "type": "boolean"
+      }
+     ]
+    },
+    "options": {}
+   }
+  }
+ ],
+ "connections": {
+  "Start": {
+   "main": [
+    [
+     {
+      "node": "Broken Code",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Broken Code": {
+   "main": [
+    [
+     {
+      "node": "After",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "settings": {
+  "executionOrder": "v1"
+ }
+}

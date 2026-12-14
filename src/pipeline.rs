@@ -15,6 +15,8 @@ pub struct CompileOptions {
     pub opt: OptOptions,
     pub backend: BackendOptions,
     pub validate: bool,
+    /// Maximum repair attempts after a failed validation (0 disables the repair loop).
+    pub max_repairs: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -69,6 +71,36 @@ pub fn compile(src: &str, opts: &CompileOptions) -> Result<(IrWorkflow, Generate
 
 /// Full pipeline writing to `out`. `out` must not exist, be empty, or be a previous n8n2py output.
 pub fn compile_to_dir(src: &str, out: &Path, opts: &CompileOptions) -> Result<Outcome, PipelineError> {
+    let mut opts = opts.clone();
+    let mut history: Vec<crate::repair::Attempt> = vec![];
+    loop {
+        let (ir, generated, passes, diags, checks, blocked) = build_once(src, out, &opts)?;
+        let status = status_of(&generated, &checks, blocked, opts.validate, error_count(&diags));
+        if let Some(last) = history.last_mut() {
+            last.resolved = Some(status != MigrationStatus::Failed);
+        }
+        let retry = if status == MigrationStatus::Failed && history.len() < opts.max_repairs {
+            crate::repair::next(&checks, &generated, &opts, &history)
+        } else {
+            None
+        };
+        if let Some((next_opts, attempt)) = retry {
+            history.push(attempt);
+            opts = next_opts;
+            // Everything in `out` was written by the attempt just made (prepare_dir checked it).
+            std::fs::remove_dir_all(out)?;
+            continue;
+        }
+        let mut report = report(&ir, &generated, &passes, &diags, &checks, status, &opts, source_node_count(src));
+        report["correction_history"] = serde_json::to_value(&history).unwrap_or_default();
+        std::fs::write(out.join("migration_report.json"), serde_json::to_string_pretty(&report).unwrap_or_default() + "\n")?;
+        return Ok(Outcome { ir, generated, status, report });
+    }
+}
+
+type Built = (IrWorkflow, Generated, Vec<optimize::PassRecord>, Vec<Value>, Vec<Check>, bool);
+
+fn build_once(src: &str, out: &Path, opts: &CompileOptions) -> Result<Built, PipelineError> {
     let (ir, generated, passes, diags) = compile(src, opts)?;
     prepare_dir(out)?;
     let blocked = !generated.blocking().is_empty();
@@ -81,16 +113,14 @@ pub fn compile_to_dir(src: &str, out: &Path, opts: &CompileOptions) -> Result<Ou
             }
             std::fs::write(&p, content)?;
         }
+        checks.push(validate::secrets::scan(src, &generated.files));
         if opts.validate {
             validate::format(out);
             let pkgs: Vec<&str> = generated.packages.iter().copied().collect();
-            checks = validate::validate(out, &pkgs);
+            checks.extend(validate::validate(out, &pkgs));
         }
     }
-    let status = status_of(&generated, &checks, blocked, opts.validate);
-    let report = report(&ir, &generated, &passes, &diags, &checks, status, opts);
-    std::fs::write(out.join("migration_report.json"), serde_json::to_string_pretty(&report).unwrap_or_default() + "\n")?;
-    Ok(Outcome { ir, generated, status, report })
+    Ok((ir, generated, passes, diags, checks, blocked))
 }
 
 fn prepare_dir(out: &Path) -> Result<(), PipelineError> {
@@ -112,14 +142,32 @@ fn prepare_dir(out: &Path) -> Result<(), PipelineError> {
     Ok(())
 }
 
-fn status_of(g: &Generated, checks: &[Check], blocked: bool, validated: bool) -> MigrationStatus {
+/// Number of error-severity diagnostics (e.g. connections to unknown nodes).
+pub fn error_count(diags: &[Value]) -> usize {
+    diags.iter().filter(|d| d.get("severity").and_then(|s| s.as_str()) == Some("error")).count()
+}
+
+/// Executable nodes in the source export (sticky notes are annotations, not nodes).
+pub fn source_node_count(src: &str) -> usize {
+    let v: Value = serde_json::from_str(src).unwrap_or_default();
+    let v = if v.is_array() { v.get(0).cloned().unwrap_or_default() } else { v };
+    let root = if v.get("nodes").is_none() { v.get("data").cloned().unwrap_or_default() } else { v };
+    root.get("nodes")
+        .and_then(|n| n.as_array())
+        .map_or(0, |a| a.iter().filter(|n| n.get("type").and_then(|t| t.as_str()) != Some("n8n-nodes-base.stickyNote")).count())
+}
+
+fn status_of(g: &Generated, checks: &[Check], blocked: bool, validated: bool, errors: usize) -> MigrationStatus {
     if blocked {
         return MigrationStatus::Blocked;
     }
     if checks.iter().any(|c| c.status == CheckStatus::Failed) {
         return MigrationStatus::Failed;
     }
-    if g.nodes.iter().any(|n| matches!(n.status, NodeStatus::Stub | NodeStatus::Partial)) {
+    // Error diagnostics mean the source workflow itself is inconsistent (dangling connections,
+    // unknown node references): the code may be correct for what n8n would run, but the
+    // migration cannot be called complete.
+    if errors > 0 || g.nodes.iter().any(|n| matches!(n.status, NodeStatus::Stub | NodeStatus::Partial)) {
         return MigrationStatus::Partial;
     }
     if !validated || checks.iter().any(|c| c.status == CheckStatus::Unverified) {
@@ -128,6 +176,7 @@ fn status_of(g: &Generated, checks: &[Check], blocked: bool, validated: bool) ->
     MigrationStatus::Success
 }
 
+#[allow(clippy::too_many_arguments)]
 fn report(
     ir: &IrWorkflow,
     g: &Generated,
@@ -136,6 +185,7 @@ fn report(
     checks: &[Check],
     status: MigrationStatus,
     opts: &CompileOptions,
+    src_nodes: usize,
 ) -> Value {
     let count = |s: NodeStatus| g.nodes.iter().filter(|n| n.status == s).count();
     let mut not_verified = vec![
@@ -144,6 +194,18 @@ fn report(
     ];
     if !opts.validate {
         not_verified.push("Validation was disabled (--no-validate): the generated code was not parsed, imported or tested.".into());
+    }
+    let errors = error_count(diags);
+    if errors > 0 {
+        not_verified.push(format!(
+            "The source workflow has {errors} error diagnostic(s) (see 'diagnostics'); nodes cut off by them were not migrated."
+        ));
+    }
+    if src_nodes > g.nodes.len() {
+        not_verified.push(format!(
+            "{} of {src_nodes} source nodes are not in the generated code (unreachable, disabled-and-elided, or optimized away; see 'optimizations').",
+            src_nodes - g.nodes.len()
+        ));
     }
     for c in checks.iter().filter(|c| c.status == CheckStatus::Unverified) {
         not_verified.push(format!("{}: {}", c.name, c.detail));

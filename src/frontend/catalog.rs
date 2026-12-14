@@ -33,6 +33,7 @@ pub static CATALOG: &[NodeSpec] = &[
     s("set", 1.0, 3.4, Support::Planned),
     s("code", 1.0, 2.0, Support::Planned),
     s("merge", 1.0, 3.1, Support::Planned),
+    s("stopAndError", 1.0, 1.0, Support::Planned),
     NodeSpec { short_type: "splitInBatches", min_version: 1.0, max_version: 3.0, support: Support::Planned, loop_capable: true },
     s("splitOut", 1.0, 1.0, Support::Planned),
     s("filter", 1.0, 2.2, Support::Planned),

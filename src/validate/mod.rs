@@ -1,13 +1,17 @@
 //! Validation of a generated project: Python syntax, imports, lint, and its generated tests.
 //!
-//! Generated code is executed only in a child process with a scrubbed environment (no
-//! secrets or PYTHON* variables inherited), a time limit, and tests that block non-loopback
-//! network access. Full sandboxing (resource limits, OS isolation) is Phase 7.
+//! Generated code is executed only inside a [`sandbox::Sandbox`]: a temporary working copy,
+//! scrubbed environment, in-process network/process guard, OS resource limits (Windows Job
+//! Object) and a wall-clock limit.
+
+pub mod branches;
+pub mod sandbox;
+pub mod secrets;
 
 use serde::Serialize;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -25,65 +29,14 @@ pub struct Check {
     pub detail: String,
 }
 
-fn check(name: &str, status: CheckStatus, detail: impl Into<String>) -> Check {
+pub(crate) fn check(name: &str, status: CheckStatus, detail: impl Into<String>) -> Check {
     Check { name: name.into(), status, detail: detail.into() }
 }
 
-/// Environment variables passed through to child processes (everything else is dropped).
-const KEEP_ENV: &[&str] =
-    &["PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "COMSPEC"];
+pub use sandbox::{run, Output};
 
 fn command(program: &str, dir: &Path) -> Command {
-    let mut c = Command::new(program);
-    c.current_dir(dir).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    for k in KEEP_ENV {
-        if let Ok(v) = std::env::var(k) {
-            c.env(k, v);
-        }
-    }
-    c.env("PYTHONDONTWRITEBYTECODE", "1").env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
-    c
-}
-
-pub struct Output {
-    pub ok: bool,
-    pub timed_out: bool,
-    pub text: String,
-}
-
-/// Run with a time limit; the child is killed when it expires.
-pub fn run(mut cmd: Command, limit: Duration) -> std::io::Result<Output> {
-    let mut child = cmd.spawn()?;
-    let start = Instant::now();
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(o) = stdout.as_mut() {
-            let _ = std::io::Read::read_to_string(o, &mut s);
-        }
-        s
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(e) = stderr.as_mut() {
-            let _ = std::io::Read::read_to_string(e, &mut s);
-        }
-        s
-    });
-    let (ok, timed_out) = loop {
-        if let Some(st) = child.try_wait()? {
-            break (st.success(), false);
-        }
-        if start.elapsed() > limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            break (false, true);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let text = format!("{}{}", out_t.join().unwrap_or_default(), err_t.join().unwrap_or_default());
-    Ok(Output { ok, timed_out, text })
+    sandbox::base_command(program, dir)
 }
 
 /// The Python interpreter to use: `N8N2PY_PYTHON`, else `python`, else `python3`.
@@ -128,8 +81,18 @@ pub fn validate(dir: &Path, packages: &[&str]) -> Vec<Check> {
         return out;
     };
     let limit = Duration::from_secs(300);
+    let sb = match sandbox::Sandbox::new(dir) {
+        Ok(s) => s,
+        Err(e) => {
+            for n in ["python_syntax", "imports", "tests"] {
+                out.push(check(n, CheckStatus::Unverified, format!("could not create the validation sandbox: {e}")));
+            }
+            return out;
+        }
+    };
+    let mut limited = false;
     // 1. Syntax of every generated file (parsed, never executed).
-    let mut c = command(&py, dir);
+    let mut c = sb.python(&py);
     c.args(["-c", SYNTAX_CHECK]);
     match run(c, limit) {
         Ok(o) if o.ok => out.push(check("python_syntax", CheckStatus::Passed, format!("all files parse (Python {version})"))),
@@ -139,14 +102,14 @@ pub fn validate(dir: &Path, packages: &[&str]) -> Vec<Check> {
     // 2. Third-party packages present in this interpreter?
     let mut missing = vec![];
     for p in packages.iter().chain(["pytest"].iter()) {
-        let mut c = command(&py, dir);
+        let mut c = sb.python(&py);
         c.args(["-c", &format!("import {}", import_name(p))]);
         if !run(c, Duration::from_secs(60)).map(|o| o.ok).unwrap_or(false) {
             missing.push(*p);
         }
     }
     // 3. Lint for definite errors (undefined names, syntax-level issues) when ruff exists.
-    let mut c = command("ruff", dir);
+    let mut c = sb.tool("ruff");
     c.args(["check", "--quiet", "--no-cache", "--select", "F821,F822,F823,E9,F63,F7", "."]);
     match run(c, Duration::from_secs(120)) {
         Ok(o) if o.ok => out.push(check("lint", CheckStatus::Passed, "ruff: no undefined names or invalid code")),
@@ -161,10 +124,12 @@ pub fn validate(dir: &Path, packages: &[&str]) -> Vec<Check> {
     if !missing_runtime.is_empty() {
         out.push(check("imports", CheckStatus::Unverified, format!("packages not installed for {py}: {}", missing_runtime.join(", "))));
     } else {
-        let mut c = command(&py, dir);
+        let mut c = sb.python(&py);
         c.args(["-c", "import main, workflow.graph"]);
         match run(c, limit) {
-            Ok(o) if o.ok => out.push(check("imports", CheckStatus::Passed, "main and workflow.graph import cleanly")),
+            Ok(o) if o.ok && !o.text.contains("n8n2py sandbox:") => {
+                out.push(check("imports", CheckStatus::Passed, "main and workflow.graph import cleanly"))
+            }
             Ok(o) => out.push(check("imports", CheckStatus::Failed, tail(&o.text, 20))),
             Err(e) => out.push(check("imports", CheckStatus::Unverified, e.to_string())),
         }
@@ -173,9 +138,11 @@ pub fn validate(dir: &Path, packages: &[&str]) -> Vec<Check> {
     if !missing.is_empty() {
         out.push(check("tests", CheckStatus::Unverified, format!("packages not installed for {py}: {}", missing.join(", "))));
     } else {
-        let mut c = command(&py, dir);
-        c.args(["-m", "pytest", "-q", "-rxXs", "--no-header"]);
-        match run(c, limit) {
+        let mut c = sb.python(&py);
+        c.args(["-m", "pytest", "-q", "-rxXs", "--no-header", "-p", "no:cacheprovider"]);
+        let r = run(c, limit);
+        limited = r.as_ref().is_ok_and(|o| o.limited);
+        match r {
             Ok(o) if o.timed_out => out.push(check("tests", CheckStatus::Failed, "timed out after 300 s")),
             Ok(o) if o.ok && o.text.contains(" skipped") => out.push(check("tests", CheckStatus::Unverified, tail(&o.text, 12))),
             Ok(o) if o.ok => out.push(check("tests", CheckStatus::Passed, tail(&o.text, 8))),
@@ -183,6 +150,18 @@ pub fn validate(dir: &Path, packages: &[&str]) -> Vec<Check> {
             Err(e) => out.push(check("tests", CheckStatus::Unverified, e.to_string())),
         }
     }
+    out.push(check(
+        "sandbox",
+        CheckStatus::Passed,
+        format!(
+            "generated code ran in a temporary copy with network, DNS and process creation blocked{}",
+            if limited {
+                "; OS limits: 1 GiB memory per process, 4 processes (Windows Job Object)"
+            } else {
+                "; OS resource limits not applied on this host"
+            }
+        ),
+    ));
     out
 }
 

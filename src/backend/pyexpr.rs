@@ -7,7 +7,7 @@ use crate::frontend::expr_parser::{Expr, TplPart};
 use std::collections::BTreeSet;
 
 /// n8n variables and the attribute of the runtime `ExprContext` (`c`) they map to.
-const DOLLAR: &[(&str, &str)] = &[
+pub const DOLLAR: &[(&str, &str)] = &[
     ("$json", "json"),
     ("$binary", "binary"),
     ("$input", "input"),

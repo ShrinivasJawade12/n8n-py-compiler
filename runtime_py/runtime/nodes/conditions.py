@@ -238,6 +238,11 @@ def legacy_if_matches(ctx: NodeContext, params: dict, item: Item, index: int) ->
     return all(results) if combine == "all" else any(results)
 
 
+def legacy_compare(typ: str, op: str, a: Any, b: Any) -> bool:
+    """Comparison used by IF v1 and Switch v1 (n8n's pre-filter-component semantics)."""
+    return _legacy(typ, op, a, b)
+
+
 def _legacy(typ: str, op: str, a: Any, b: Any) -> bool:
     if op == "isEmpty":
         return _is_empty(a)
@@ -248,6 +253,9 @@ def _legacy(typ: str, op: str, a: Any, b: Any) -> bool:
         return {"equal": x == y, "notEqual": x != y, "larger": x > y, "largerEqual": x >= y, "smaller": x < y, "smallerEqual": x <= y}[op]
     if typ == "boolean":
         return {"equal": truthy(a) == truthy(b), "notEqual": truthy(a) != truthy(b)}[op]
+    if typ == "dateTime" and op in ("after", "before"):
+        x, y = _coerce(a, "dateTime", False, "value1"), _coerce(b, "dateTime", False, "value2")
+        return x > y if op == "after" else x < y
     if typ == "string":
         s, t = to_str(a) if a is not U else "", to_str(b) if b is not U else ""
         ops = {"equal": s == t, "notEqual": s != t, "contains": t in s, "notContains": t not in s, "startsWith": s.startswith(t),

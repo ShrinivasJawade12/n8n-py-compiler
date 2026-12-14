@@ -1,0 +1,1 @@
+return [{json: {a: "1" + 2, b: "3" * "4", c: [] + {}, d: null + 1, e: "10" < "9", f: 10 < 9, g: 0.1 + 0.2, h: (1.005).toFixed(2), i: parseInt("42px"), j: typeof null, k: [1,2] == "1,2", l: !!"0", m: 7 / 0, n: -7 % 3, o: 2 ** 10, p: 5 >>> 1, q: ~5, r: String(undefined)}}]

@@ -67,19 +67,76 @@ fn one_of(n: &IrNode, path: &str, default: &str, allowed: &[&str], what: &str) -
 }
 
 fn check_http(n: &IrNode) -> Result<(), String> {
-    one_of(n, "authentication", "none", &["none", "genericCredentialType"], "authentication")?;
+    one_of(n, "authentication", "none", &["none", "genericCredentialType", "predefinedCredentialType"], "authentication")?;
+    if const_str(n, "authentication") == Some("predefinedCredentialType") {
+        predefined_auth_kind(n)?;
+    }
     if const_str(n, "authentication") == Some("genericCredentialType") {
         one_of(n, "genericAuthType", "", &["httpHeaderAuth", "httpBasicAuth", "httpQueryAuth", "httpBearerAuth"], "generic auth type")?;
     }
     one_of(n, "contentType", "json", &["json", "form-urlencoded", "raw"], "body content type")
 }
 fn check_merge(n: &IrNode) -> Result<(), String> {
-    if n.source.type_version >= 3.0 {
+    let v = n.source.type_version;
+    if v >= 3.0 {
         one_of(n, "mode", "append", &["append", "combine", "combineByPosition", "combineByFields", "chooseBranch"], "Merge mode")?;
-        one_of(n, "joinMode", "keepMatches", &["keepMatches"], "Merge join mode")?;
-        one_of(n, "outputDataFrom", "both", &["both"], "Merge output")
     } else {
-        one_of(n, "mode", "append", &["append", "passThrough"], "Merge mode")
+        // Merge v2 / v2.1
+        one_of(n, "mode", "append", &["append", "combine", "chooseBranch"], "Merge mode")?;
+        one_of(n, "combinationMode", "mergeByFields", &["mergeByFields", "mergeByPosition", "multiplex"], "Merge combination mode")?;
+        one_of(n, "chooseBranchMode", "waitForBoth", &["waitForBoth"], "Merge choose-branch mode")?;
+    }
+    one_of(n, "joinMode", "keepMatches", &["keepMatches"], "Merge join mode")?;
+    one_of(n, "outputDataFrom", "both", &["both"], "Merge output")
+}
+fn check_merge_v1(n: &IrNode) -> Result<(), String> {
+    one_of(
+        n,
+        "mode",
+        "append",
+        &["append", "passThrough", "wait", "multiplex", "mergeByIndex", "mergeByKey", "keepKeyMatches", "removeKeyMatches"],
+        "Merge v1 mode",
+    )?;
+    one_of(n, "join", "left", &["inner", "left", "outer"], "Merge v1 join")?;
+    one_of(n, "overwrite", "always", &["always", "blank", "undefined"], "Merge v1 overwrite")
+}
+fn check_switch_v1(n: &IrNode) -> Result<(), String> {
+    one_of(n, "mode", "rules", &["rules", "expression"], "Switch mode")?;
+    one_of(n, "dataType", "number", &["number", "string", "boolean", "dateTime"], "Switch data type")
+}
+fn check_stop(n: &IrNode) -> Result<(), String> {
+    one_of(n, "errorType", "errorMessage", &["errorMessage", "errorObject"], "Stop and Error type")
+}
+
+/// Generic HTTP credential types n8n defines with a fixed `authenticate` rule.
+pub const HTTP_AUTH_TYPES: &[&str] = &["httpHeaderAuth", "httpBasicAuth", "httpQueryAuth", "httpBearerAuth"];
+
+/// Auth kind for `predefinedCredentialType`: the `nodeCredentialType` parameter, else the
+/// type of the single attached credential. Only the generic HTTP types are supported.
+pub fn predefined_auth_kind(n: &IrNode) -> Result<String, String> {
+    let kind = match const_str(n, "nodeCredentialType") {
+        Some(k) => k.to_string(),
+        None if n.param("nodeCredentialType").is_some() => return Err("nodeCredentialType must be a constant".into()),
+        None => {
+            let prefix: Vec<&str> = n.credentials.iter().filter_map(|c| c.strip_prefix("CRED_")).collect();
+            let found: Vec<&&str> =
+                HTTP_AUTH_TYPES.iter().filter(|t| prefix.iter().any(|p| p.starts_with(&format!("{}_", t.to_ascii_uppercase())))).collect();
+            match found.as_slice() {
+                [one] => one.to_string(),
+                _ => return Err("predefined credential type could not be determined (no nodeCredentialType)".into()),
+            }
+        }
+    };
+    if HTTP_AUTH_TYPES.contains(&kind.as_str()) {
+        Ok(kind)
+    } else {
+        Err(format!("predefined credential type '{kind}' is not supported (only {})", HTTP_AUTH_TYPES.join(", ")))
+    }
+}
+fn http_extra(n: &IrNode) -> Vec<Py> {
+    match predefined_auth_kind(n) {
+        Ok(k) if const_str(n, "authentication") == Some("predefinedCredentialType") => vec![py::s(&k)],
+        _ => vec![],
     }
 }
 fn check_wait(n: &IrNode) -> Result<(), String> {
@@ -148,10 +205,19 @@ pub static REGISTRY: &[Converter] = &[
         module: "http",
         func: "request",
         packages: &["httpx"],
-        extra: none,
+        extra: http_extra,
         check: check_http,
     },
     Converter { op: "flow.if", versions: (1.0, 2.2), module: "flow", func: "if_", packages: &[], extra: none, check: ok },
+    Converter {
+        op: "flow.switch",
+        versions: (1.0, 1.0),
+        module: "flow",
+        func: "switch_v1",
+        packages: &[],
+        extra: n_outputs,
+        check: check_switch_v1,
+    },
     Converter {
         op: "flow.switch",
         versions: (3.0, 3.2),
@@ -163,12 +229,30 @@ pub static REGISTRY: &[Converter] = &[
     },
     Converter { op: "data.set", versions: (1.0, 3.4), module: "data", func: "set_", packages: &[], extra: none, check: check_set },
     Converter { op: "data.code", versions: (1.0, 2.0), module: "data", func: "code", packages: &[], extra: none, check: check_code },
+    Converter {
+        op: "flow.merge",
+        versions: (1.0, 1.0),
+        module: "flow",
+        func: "merge_v1",
+        packages: &[],
+        extra: none,
+        check: check_merge_v1,
+    },
     Converter { op: "flow.merge", versions: (2.0, 3.1), module: "flow", func: "merge", packages: &[], extra: none, check: check_merge },
     Converter { op: "flow.loop", versions: (3.0, 3.0), module: "flow", func: "loop", packages: &[], extra: none, check: ok },
     Converter { op: "data.split_out", versions: (1.0, 1.0), module: "data", func: "split_out", packages: &[], extra: none, check: ok },
     Converter { op: "flow.filter", versions: (2.0, 2.2), module: "flow", func: "filter_", packages: &[], extra: n_outputs, check: ok },
     Converter { op: "flow.wait", versions: (1.0, 1.1), module: "flow", func: "wait", packages: &[], extra: none, check: check_wait },
     Converter { op: "flow.noop", versions: (1.0, 1.0), module: "flow", func: "noop", packages: &[], extra: none, check: ok },
+    Converter {
+        op: "flow.stop_and_error",
+        versions: (1.0, 1.0),
+        module: "flow",
+        func: "stop_and_error",
+        packages: &[],
+        extra: none,
+        check: check_stop,
+    },
 ];
 
 /// Find the converter for a node, or explain why there is none.
@@ -222,6 +306,7 @@ mod tests {
             "flow.filter",
             "flow.wait",
             "flow.noop",
+            "flow.stop_and_error",
         ] {
             assert!(REGISTRY.iter().any(|c| c.op == op), "{op}");
             assert!(crate::ir::builder::KNOWN_OPS.contains(&op), "{op}");

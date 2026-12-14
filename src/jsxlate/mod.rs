@@ -3,6 +3,11 @@
 //! Phase 5 supports bodies that consist of a single `return <expression>;` (the expression
 //! subset of the expression parser). Statement-level translation is Phase 6.
 
+pub mod ast;
+pub mod lexer;
+pub mod parser;
+pub mod translate;
+
 use crate::frontend::expr_parser::{parse_expr, Expr};
 
 /// Parse a Code-node body of the form `return <expression>;` (comments allowed).
@@ -62,6 +67,11 @@ fn strip_comments(src: &str) -> String {
         }
     }
     out
+}
+
+/// Translation check used by the corpus survey (no code is kept).
+pub fn survey_translate(src: &str) -> Result<(), String> {
+    translate::translate(src, translate::Mode::AllItems).map(|_| ())
 }
 
 #[cfg(test)]

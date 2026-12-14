@@ -63,8 +63,14 @@ def num_to_str(x: float) -> str:
         return "Infinity" if x > 0 else "-Infinity"
     if x == 0:
         return "0"
-    if x.is_integer() and abs(x) < 1e21:
+    if x.is_integer() and abs(x) < 2**53:
         return str(int(x))
+    if x.is_integer() and abs(x) < 1e21:
+        # Shortest round-trip digits, then zeros (JS prints 123456789012345680000).
+        mant, exp = repr(x).split("e") if "e" in repr(x) else (repr(x).rstrip("0").rstrip("."), "0")
+        digits = mant.replace(".", "").replace("-", "")
+        frac = len(mant.split(".")[1]) if "." in mant else 0
+        return ("-" if x < 0 else "") + digits + "0" * (int(exp) - frac)
     r = repr(x)
     if "e" in r:
         mant, exp = r.split("e")
@@ -291,6 +297,8 @@ def arr(items: list[Any]) -> list[Any]:
                 out.extend(list(v))
             elif isinstance(v, list):
                 out.extend(v)
+            elif hasattr(v, "js_iter"):
+                out.extend(v.js_iter())
             else:
                 raise JSError(f"TypeError: {to_str(v)} is not iterable")
         else:
@@ -380,3 +388,103 @@ def nullish_p(v: Any) -> bool:
 
 def void(_: Any) -> Any:
     return U
+
+
+# ---------------------------------------------------------------- Code-node statements
+class JSThrow(JSError):
+    """A value thrown by JavaScript `throw`. The message is what n8n shows for the node."""
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+        msg = getattr(value, "message", None)
+        super().__init__(msg if isinstance(msg, str) else to_str(value))
+
+
+def throw_(v: Any) -> JSThrow:
+    return JSThrow(v)
+
+
+def caught(e: BaseException) -> Any:
+    """The JS value a `catch (e)` clause binds. Unsupported features are never swallowed."""
+    if isinstance(e, Unsupported):
+        raise e
+    if isinstance(e, JSThrow):
+        return e.value
+    from .jsbuiltins import JSErrorObj
+
+    msg = str(e)
+    for kind in ("TypeError", "RangeError", "SyntaxError", "ReferenceError"):
+        if msg.startswith(kind + ": "):
+            return JSErrorObj(msg[len(kind) + 2 :], kind)
+    return JSErrorObj(msg, "Error")
+
+
+async def await_(v: Any) -> Any:
+    import inspect
+
+    while inspect.isawaitable(v):
+        v = await v
+    res = getattr(v, "js_settled", None)
+    if res is not None:
+        return await await_(res())
+    return v
+
+
+def inc(v: Any) -> Any:
+    return norm(to_num(v) + 1)
+
+
+def dec(v: Any) -> Any:
+    return norm(to_num(v) - 1)
+
+
+def first(*a: Any) -> Any:
+    return a[0]
+
+
+def last(*a: Any) -> Any:
+    return a[-1] if a else U
+
+
+def to_int32(v: Any) -> int:
+    n = to_num(v)
+    if not is_num(n) or math.isnan(n) or math.isinf(n):
+        return 0
+    n = int(n) & 0xFFFFFFFF
+    return n - 0x100000000 if n >= 0x80000000 else n
+
+
+def to_uint32(v: Any) -> int:
+    return to_int32(v) & 0xFFFFFFFF
+
+
+def bitand(a: Any, b: Any) -> int:
+    return to_int32(to_int32(a) & to_int32(b))
+
+
+def bitor(a: Any, b: Any) -> int:
+    return to_int32(to_int32(a) | to_int32(b))
+
+
+def bitxor(a: Any, b: Any) -> int:
+    return to_int32(to_int32(a) ^ to_int32(b))
+
+
+def bitnot(a: Any) -> int:
+    return to_int32(~to_int32(a))
+
+
+def shl(a: Any, b: Any) -> int:
+    return to_int32(to_int32(a) << (to_uint32(b) & 31))
+
+
+def shr(a: Any, b: Any) -> int:
+    return to_int32(a) >> (to_uint32(b) & 31)
+
+
+def ushr(a: Any, b: Any) -> int:
+    return to_uint32(a) >> (to_uint32(b) & 31)
+
+
+def prop_key(v: Any) -> str:
+    return to_str(v)

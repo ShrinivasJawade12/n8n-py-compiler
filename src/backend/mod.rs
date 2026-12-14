@@ -19,6 +19,7 @@ pub mod values;
 
 use crate::frontend::ast::TriggerKind;
 use crate::ir::{IrNode, IrValue, IrWorkflow, NodeKind};
+use crate::jsxlate::translate::{translate, Mode};
 use converters::Converter;
 use py::{name, Py, Stmt};
 use pyexpr::ExprTranslator;
@@ -31,6 +32,9 @@ use values::{json_to_py, Lowering, Untranslatable};
 pub struct BackendOptions {
     /// Generate `NotImplementedError` stubs for unsupported nodes instead of failing.
     pub allow_stubs: bool,
+    /// Node ids the repair loop replaced by stubs (with the reason), after validation showed
+    /// their generated code fails. Only used together with `allow_stubs`.
+    pub force_stub: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -175,6 +179,10 @@ fn emit_node(
     let mut low = Lowering::new(helpers);
     let params = low.params(&n.params);
     let conv = converters::lookup(n);
+    if let Some(reason) = opts.force_stub.get(&n.id) {
+        return finish_unsupported(n, &header, &params, &low, opts, format!("replaced by a stub by the repair loop: {reason}"));
+    }
+    let mut extra: Vec<Stmt> = vec![];
     let (mut status, mut problems, body): (NodeStatus, Vec<String>, Vec<Stmt>) = match conv {
         Ok(c) => {
             if !c.module.is_empty() {
@@ -188,7 +196,10 @@ fn emit_node(
                 ]
             } else if n.op == "data.code" {
                 match code_body(n) {
-                    Ok(stmts) => stmts,
+                    Ok((module, stmts)) => {
+                        extra = module;
+                        stmts
+                    }
                     Err(e) => return finish_unsupported(n, &header, &params, &low, opts, e),
                 }
             } else {
@@ -206,7 +217,7 @@ fn emit_node(
             status = NodeStatus::Unsupported;
         }
     }
-    let code = node_module(&header, &params, &low, n, conv.ok(), body);
+    let code = node_module(&header, &params, &low, n, conv.ok(), extra, body);
     (status, problems, code)
 }
 
@@ -225,12 +236,20 @@ fn finish_unsupported(
     let mut problems = vec![reason.clone()];
     problems.extend(low.problems.iter().map(describe));
     let status = if opts.allow_stubs { NodeStatus::Stub } else { NodeStatus::Unsupported };
-    let code = node_module(header, params, low, n, None, converters::stub_body(n, &reason));
+    let code = node_module(header, params, low, n, None, vec![], converters::stub_body(n, &reason));
     (status, problems, code)
 }
 
-fn node_module(header: &str, params: &Py, low: &Lowering, n: &IrNode, conv: Option<&Converter>, body: Vec<Stmt>) -> String {
-    let body_src = py::module(&body);
+fn node_module(
+    header: &str,
+    params: &Py,
+    low: &Lowering,
+    n: &IrNode,
+    conv: Option<&Converter>,
+    extra: Vec<Stmt>,
+    body: Vec<Stmt>,
+) -> String {
+    let body_src = py::module(&body) + &py::module(&extra);
     let params_src = params.render();
     let mut st = vec![Stmt::Docstring(header.into()), Stmt::FromImport("__future__".into(), vec!["annotations".into()]), Stmt::Blank];
     let uses_j = params_src.contains("J.") || body_src.contains("J.");
@@ -270,37 +289,39 @@ fn node_module(header: &str, params: &Py, low: &Lowering, n: &IrNode, conv: Opti
     st.push(Stmt::Assign("PARAMS".into(), params.clone()));
     st.push(Stmt::Blank);
     st.push(Stmt::Blank);
+    if !extra.is_empty() {
+        st.extend(extra);
+        st.push(Stmt::Blank);
+        st.push(Stmt::Blank);
+    }
     st.push(Stmt::AsyncDef { name: "run".into(), params: vec!["ctx".into(), "inputs".into()], body });
     py::module(&st) + "\n"
 }
 
-/// Code node (Phase 5 subset): a body that is a single `return <expression>;`.
-/// General JavaScript statements are handled by the JS translator (Phase 6).
-fn code_body(n: &IrNode) -> Result<Vec<Stmt>, String> {
+/// Code node: the JavaScript is translated to a module-level `async def body(c)` (plus
+/// compiled regex constants); `run` hands it to the runtime's Code-node driver.
+fn code_body(n: &IrNode) -> Result<(Vec<Stmt>, Vec<Stmt>), String> {
     let mode = converters::const_str(n, "mode").unwrap_or("runOnceForAllItems").to_string();
-    let src = match n.param("jsCode") {
+    let lang = converters::const_str(n, "language").unwrap_or("javaScript");
+    if lang != "javaScript" {
+        return Err(format!("Code node language '{lang}' is not supported (only JavaScript is translated)"));
+    }
+    let key = if n.source.type_version < 2.0 { "functionCode" } else { "jsCode" };
+    let src = match n.param("jsCode").or_else(|| n.param(key)) {
         Some(IrValue::Const { v: Value::String(s) }) => s.clone(),
         None => return Err("Code node has no JavaScript".into()),
         _ => return Err("Code node JavaScript must be a constant".into()),
     };
-    let expr = crate::jsxlate::single_return(&src)?;
-    let mut tr = ExprTranslator::new();
-    // In the Code node `items` is the input items (legacy alias of $input.all()).
-    tr.bound.push(("items".into(), "c.items_fn()".into()));
-    let body = tr.expr(&expr).map_err(|e| format!("Code node: {e}"))?;
-    Ok(vec![
-        Stmt::Def {
-            name: "body".into(),
-            params: vec!["c".into()],
-            body: vec![Stmt::Comment(format!("JavaScript: {}", src.trim())), Stmt::Return(body)],
-        },
-        Stmt::Blank,
-        Stmt::Return(Py::Await(Box::new(py::mcall(
-            "data",
-            "code",
-            vec![name("ctx"), name("inputs"), name("PARAMS"), py::num(n.source.type_version), name("body"), py::s(&mode)],
-        )))),
-    ])
+    let jmode = if mode == "runOnceForEachItem" { Mode::EachItem } else { Mode::AllItems };
+    let t = translate(&src, jmode).map_err(|e| format!("Code node: {e}"))?;
+    let mut module = vec![Stmt::Comment("Translated from the Code node's JavaScript (see the n8n workflow for the original).".into())];
+    module.extend(t.module);
+    let run = vec![Stmt::Return(Py::Await(Box::new(py::mcall(
+        "data",
+        "code",
+        vec![name("ctx"), name("inputs"), name("PARAMS"), py::num(n.source.type_version), name("body"), py::s(&mode)],
+    ))))];
+    Ok((module, run))
 }
 
 fn trigger_entry(n: &IrNode, kind: TriggerKind) -> Py {
@@ -481,6 +502,8 @@ fn add_project_files(ir: &IrWorkflow, g: &mut Generated) {
 
 fn test_fixtures(ir: &IrWorkflow, env_keys: &[String]) -> Value {
     let mut triggers = serde_json::Map::new();
+    let synthetic: Vec<Value> =
+        ir.triggers.iter().filter(|t| ir.pin_data.get(&t.node).is_none_or(|r| r.is_empty())).map(|t| json!(t.node)).collect();
     for t in &ir.triggers {
         let items = match ir.pin_data.get(&t.node) {
             Some(rows) if !rows.is_empty() => Value::Array(rows.clone()),
@@ -505,5 +528,6 @@ fn test_fixtures(ir: &IrWorkflow, env_keys: &[String]) -> Value {
         http.insert(n.id.clone(), body);
     }
     let env: serde_json::Map<String, Value> = env_keys.iter().map(|k| (k.clone(), json!("test-value"))).collect();
-    json!({"triggers": triggers, "http": http, "http_unpinned": unpinned, "env": env})
+    let branch_cases = crate::validate::branches::cases(ir);
+    json!({"triggers": triggers, "http": http, "http_unpinned": unpinned, "env": env, "branch_cases": branch_cases, "synthetic_triggers": synthetic})
 }
