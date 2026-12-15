@@ -95,7 +95,7 @@ class ChatModel:
                          "lmChatGoogleGemini": "models/gemini-3-flash-preview" if spec.version >= 1.1 else "models/gemini-2.5-flash",
                          "lmChatDeepSeek": "deepseek-flash" if spec.version >= 1.1 else "deepseek-chat",
                          "lmChatAnthropic": _ANTHROPIC_DEFAULT.get(spec.version)}.get(self.kind)
-        self.model = to_str(_rl(p("modelName") if self.kind == "lmChatGoogleGemini" else p("model", default_model)))
+        self.model = to_str(_rl(p("modelName" if self.kind == "lmChatGoogleGemini" else "model", default_model)))
         if not self.model or self.model == "undefined":
             raise ModelError(f"no model selected on '{spec.name}'")
         self.options: dict[str, Any] = to_json_value(p("options", {}) or {})

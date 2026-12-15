@@ -52,6 +52,25 @@ pub fn item_mode(n: &IrNode) -> ItemMode {
         "data.set" | "flow.wait" | "flow.noop" => ItemMode::OneToOne,
         "flow.if" | "flow.switch" | "flow.filter" => ItemMode::Route,
         "data.split_out" | "http.request" => ItemMode::Expand,
+        // Subsets / reorderings of the input items, each keeping its own pairing.
+        "data.limit" | "data.sort" | "data.remove_duplicates" => ItemMode::Route,
+        "data.aggregate" | "data.summarize" => ItemMode::AllItems,
+        // One input item gives any number of rows, or one file holds every item.
+        "file.extract" => ItemMode::Expand,
+        "file.convert" => {
+            let op = n.param("operation").and_then(|v| v.as_const()).and_then(|v| v.as_str()).unwrap_or("csv");
+            let each = n.param("mode").and_then(|v| v.as_const()).and_then(|v| v.as_str()) == Some("each");
+            if matches!(op, "toBinary" | "toText") || (op == "toJson" && each) {
+                ItemMode::OneToOne
+            } else {
+                ItemMode::AllItems
+            }
+        }
+        "data.html" => match n.param("operation").and_then(|v| v.as_const()).and_then(|v| v.as_str()).unwrap_or("generateHtmlTemplate") {
+            "convertToHtmlTable" => ItemMode::AllItems,
+            "extractHtmlContent" => ItemMode::Expand,
+            _ => ItemMode::OneToOne,
+        },
         "flow.loop" => ItemMode::Batch,
         "flow.merge" => ItemMode::Combine,
         "data.code" => {

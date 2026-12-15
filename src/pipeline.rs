@@ -200,7 +200,7 @@ fn status_of(g: &Generated, checks: &[Check], blocked: bool, validated: bool, er
     if errors > 0 || g.nodes.iter().any(|n| matches!(n.status, NodeStatus::Stub | NodeStatus::Partial)) {
         return MigrationStatus::Partial;
     }
-    if !validated || checks.iter().any(|c| c.status == CheckStatus::Unverified) {
+    if !validated || checks.iter().any(|c| c.status == CheckStatus::Unverified) || g.nodes.iter().any(|n| !n.differences.is_empty()) {
         return MigrationStatus::Unverified;
     }
     MigrationStatus::Success
@@ -236,6 +236,11 @@ fn report(
             "{} of {src_nodes} source nodes are not in the generated code (unreachable, disabled-and-elided, or optimized away; see 'optimizations').",
             src_nodes - g.nodes.len()
         ));
+    }
+    for n in &g.nodes {
+        for d in &n.differences {
+            not_verified.push(format!("{}: {d}", n.name));
+        }
     }
     for c in checks.iter().filter(|c| c.status == CheckStatus::Unverified) {
         not_verified.push(format!("{}: {}", c.name, c.detail));

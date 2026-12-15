@@ -970,3 +970,28 @@ Design: `docs/decisions/ADR-014-service-apis-and-self-update.md`.
 First sync against n8n 2.50.11: 573 node types; n8n2py converts 45; 17 supported types have
 newer versions in n8n (HTTP Request 4.3–4.5, Webhook 2.2–2.3, IF/Filter 2.3–2.4, Set 3.5,
 Switch 3.3–3.5, Merge 3.2–3.3, AI Agent 3.0–3.1, OpenAI 2.x, Slack 2.4–2.7, and others).
+
+## Addendum (2026-12-15): node versions up to n8n 2.50.11
+All node types the compiler converts now handle their newest versions in n8n 2.50.11
+(`tools/n8n_sync.py` reports 0 missing). Each version's behaviour was read from n8n's source and
+either reproduced or refused at compile time. Seven older behaviour bugs were found and fixed, and
+Webhook / Chat Trigger nodes with authentication are now refused because the generated server
+does not check it. Details: `docs/decisions/ADR-015-n8n-2-50-node-versions.md`.
+Tests: 111 Rust, 79 Python.
+
+## Addendum (2026-12-15): transform nodes
+Added Aggregate, Limit, Sort, Remove Duplicates and Summarize, with a runtime module that
+reproduces lodash and JavaScript `Map`/object behaviour (`runtime/lodash.py`). New tool
+`tools/n8n_node_tests.py` checks our runtime against the test workflows n8n ships with its
+nodes: 8 of 8 pass. Fully convertible templates: 32 of 600. Details:
+`docs/decisions/ADR-016-transform-nodes.md`.
+
+## Addendum (2026-12-15): Respond to Webhook
+Webhook workflows that answer through Respond to Webhook nodes now migrate. The generated server
+answers as soon as the Respond node runs and lets the workflow finish, as n8n does. Fully
+convertible templates: 38 of 600. Details: `docs/decisions/ADR-017-respond-to-webhook.md`.
+
+## Addendum (2026-12-15): File and HTML nodes; flowchart and blocks views
+Extract from File, Convert to File and HTML now migrate, checked against n8n's own test
+workflows (ADR-018). The UI shows each workflow as a flowchart and as blocks (both drawn in Rust), linked,
+with the generated Python of the selected node beside them (ADR-019).

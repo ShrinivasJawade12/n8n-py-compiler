@@ -158,7 +158,8 @@ fn check_set(n: &IrNode) -> Result<(), String> {
 fn check_webhook(n: &IrNode) -> Result<(), String> {
     // The generated server does not authenticate callers: refuse rather than expose the endpoint.
     one_of(n, "authentication", "none", &["none"], "Webhook authentication")?;
-    one_of(n, "responseMode", "onReceived", &["onReceived", "lastNode"], "Webhook response mode")?;
+    // "streaming" sends chunks while the workflow runs: not implemented.
+    one_of(n, "responseMode", "onReceived", &["onReceived", "lastNode", "responseNode"], "Webhook response mode")?;
     match n.param("path") {
         Some(IrValue::Const { v: Value::String(_) }) => Ok(()),
         _ => Err("Webhook path must be a constant".into()),
@@ -215,9 +216,88 @@ fn check_agent(n: &IrNode) -> Result<(), String> {
 fn check_chain(n: &IrNode) -> Result<(), String> {
     one_of(n, "promptType", "auto", &["auto", "define", "guardrails"], "prompt source")
 }
+fn check_sort(n: &IrNode) -> Result<(), String> {
+    one_of(n, "type", "simple", &["simple", "random"], "Sort type")
+}
+fn check_extract(n: &IrNode) -> Result<(), String> {
+    one_of(n, "operation", "csv", &["csv", "xlsx", "pdf", "text", "xml", "fromJson", "binaryToPropery"], "Extract from File operation")
+}
+fn check_convert(n: &IrNode) -> Result<(), String> {
+    one_of(n, "operation", "csv", &["csv", "xlsx", "toJson", "toBinary", "toText"], "Convert to File operation")
+}
+fn check_html(n: &IrNode) -> Result<(), String> {
+    one_of(n, "operation", "generateHtmlTemplate", &["generateHtmlTemplate", "extractHtmlContent", "convertToHtmlTable"], "HTML operation")
+}
+fn check_remove_duplicates(n: &IrNode) -> Result<(), String> {
+    if n.source.type_version >= 2.0 {
+        // "Remove items processed in previous executions" needs n8n's persistent deduplication store.
+        one_of(n, "operation", "removeDuplicateInputItems", &["removeDuplicateInputItems"], "Remove Duplicates operation")?;
+    }
+    Ok(())
+}
+/// Ways a converted node's output is known to differ from n8n's. Listed in the report; any
+/// entry keeps the migration from being reported as SUCCESS.
+pub fn known_differences(n: &IrNode) -> Vec<String> {
+    let mut out = vec![];
+    let op = |default: &'static str| const_str(n, "operation").unwrap_or(default).to_string();
+    match n.op.as_str() {
+        "file.extract" => match op("csv").as_str() {
+            "pdf" => out.push(
+                "PDF text is read with pypdf, not Mozilla pdf.js as in n8n: line breaks and spacing can differ, \
+                 'info' holds what pypdf reads and 'version' is \"pypdf\""
+                    .into(),
+            ),
+            "xlsx" => out.push(
+                "the spreadsheet is read with openpyxl, not SheetJS as in n8n: cell values are the same, but number \
+                 formats and formula results can differ"
+                    .into(),
+            ),
+            _ => {}
+        },
+        "file.convert" if matches!(op("csv").as_str(), "csv" | "xlsx") => out.push(
+            "the file is written by the runtime, not SheetJS as in n8n: numbers in CSV are written in full \
+             (SheetJS rounds to its 'General' format), and the bytes of an .xlsx file differ"
+                .into(),
+        ),
+        "data.html" if op("generateHtmlTemplate") == "extractHtmlContent" && n.source.type_version >= 1.2 => {
+            let text = match n.param("extractionValues").and_then(|v| v.get("values")) {
+                Some(IrValue::List { items }) => items
+                    .iter()
+                    .any(|v| v.get("returnValue").and_then(|x| x.as_const()).and_then(|x| x.as_str()).unwrap_or("text") == "text"),
+                Some(_) => true,
+                None => false,
+            };
+            if text {
+                out.push(
+                    "'Text' values use the runtime's port of the html-to-text package: paragraphs, headings, links, \
+                     images and lists match, but tables and rare formatting can differ"
+                        .into(),
+                );
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn check_chat_trigger(n: &IrNode) -> Result<(), String> {
     // The generated chat endpoint does not authenticate users.
-    one_of(n, "authentication", "none", &["none"], "Chat Trigger authentication")
+    one_of(n, "authentication", "none", &["none"], "Chat Trigger authentication")?;
+    // Chat replies sent by Respond to Webhook / Respond to Chat nodes put the execution to wait.
+    one_of(n, "options.responseMode", "lastNode", &["lastNode"], "Chat Trigger response mode")
+}
+fn check_respond(n: &IrNode) -> Result<(), String> {
+    one_of(
+        n,
+        "respondWith",
+        "firstIncomingItem",
+        &["allIncomingItems", "firstIncomingItem", "json", "text", "binary", "redirect", "noData"],
+        "Respond to Webhook 'Respond With'",
+    )?;
+    if n.param("options").and_then(|o| o.get("enableStreaming")).is_some_and(|v| v.as_const() == Some(&Value::Bool(true))) {
+        return Err("Respond to Webhook streaming is not supported".into());
+    }
+    Ok(())
 }
 fn check_openai(n: &IrNode) -> Result<(), String> {
     one_of(n, "resource", "text", &["text"], "OpenAI resource")?;
@@ -391,8 +471,57 @@ pub static REGISTRY: &[Converter] = &[
     Converter { op: "flow.merge", versions: (2.0, 3.3), module: "flow", func: "merge", packages: &[], extra: none, check: check_merge },
     Converter { op: "flow.loop", versions: (3.0, 3.0), module: "flow", func: "loop", packages: &[], extra: none, check: ok },
     Converter { op: "data.split_out", versions: (1.0, 1.1), module: "data", func: "split_out", packages: &[], extra: none, check: ok },
+    Converter { op: "data.aggregate", versions: (1.0, 1.0), module: "transform", func: "aggregate", packages: &[], extra: none, check: ok },
+    Converter { op: "data.summarize", versions: (1.0, 1.1), module: "transform", func: "summarize", packages: &[], extra: none, check: ok },
+    Converter {
+        op: "file.extract",
+        versions: (1.0, 1.2),
+        module: "files",
+        func: "extract_from_file",
+        packages: &["openpyxl", "pypdf"],
+        extra: none,
+        check: check_extract,
+    },
+    Converter {
+        op: "file.convert",
+        versions: (1.0, 1.2),
+        module: "files",
+        func: "convert_to_file",
+        packages: &["openpyxl"],
+        extra: none,
+        check: check_convert,
+    },
+    Converter {
+        op: "data.html",
+        versions: (1.0, 1.3),
+        module: "html",
+        func: "html",
+        packages: &["beautifulsoup4", "html5lib"],
+        extra: none,
+        check: check_html,
+    },
+    Converter { op: "data.limit", versions: (1.0, 1.0), module: "transform", func: "limit", packages: &[], extra: none, check: ok },
+    Converter { op: "data.sort", versions: (1.0, 1.0), module: "transform", func: "sort", packages: &[], extra: none, check: check_sort },
+    Converter {
+        op: "data.remove_duplicates",
+        versions: (1.0, 2.0),
+        module: "transform",
+        func: "remove_duplicates",
+        packages: &[],
+        extra: none,
+        check: check_remove_duplicates,
+    },
     Converter { op: "flow.filter", versions: (2.0, 2.4), module: "flow", func: "filter_", packages: &[], extra: n_outputs, check: ok },
     Converter { op: "flow.wait", versions: (1.0, 1.3), module: "flow", func: "wait", packages: &[], extra: none, check: check_wait },
+    Converter {
+        op: "flow.respond_to_webhook",
+        versions: (1.0, 1.5),
+        module: "flow",
+        func: "respond_to_webhook",
+        packages: &[],
+        extra: none,
+        check: check_respond,
+    },
     Converter { op: "flow.noop", versions: (1.0, 1.0), module: "flow", func: "noop", packages: &[], extra: none, check: ok },
     // ---- AI (generated code calls the provider's API at runtime) ----
     Converter {

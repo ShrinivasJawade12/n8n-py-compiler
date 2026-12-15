@@ -1,0 +1,29 @@
+{
+  "name": "Scrape a page into a JSON report file",
+  "nodes": [
+    {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "typeVersion": 1, "position": [0, 0], "parameters": {}},
+    {"id": "2", "name": "Page", "type": "n8n-nodes-base.set", "typeVersion": 3.4, "position": [200, 0],
+     "parameters": {"mode": "raw", "jsonOutput": "{\"page\": \"<html><head><title>Shop</title></head><body><h1>Offers</h1><a href='/a'>A</a> <a href='/b'>B</a></body></html>\"}", "options": {}}},
+    {"id": "3", "name": "Extract", "type": "n8n-nodes-base.html", "typeVersion": 1.1, "position": [400, 0],
+     "parameters": {"operation": "extractHtmlContent", "dataPropertyName": "page", "options": {"trimValues": true},
+       "extractionValues": {"values": [
+         {"key": "title", "cssSelector": "title"},
+         {"key": "links", "cssSelector": "a", "returnValue": "attribute", "attribute": "href", "returnArray": true}]}}},
+    {"id": "4", "name": "Summary", "type": "n8n-nodes-base.html", "typeVersion": 1.2, "position": [600, 0],
+     "parameters": {"html": "<p>{{ $json.title }} has {{ $json.links.length }} links</p>"}},
+    {"id": "5", "name": "To JSON file", "type": "n8n-nodes-base.convertToFile", "typeVersion": 1.1, "position": [800, 0],
+     "parameters": {"operation": "toJson", "options": {"fileName": "report.json"}}},
+    {"id": "6", "name": "Read back", "type": "n8n-nodes-base.extractFromFile", "typeVersion": 1, "position": [1000, 0],
+     "parameters": {"operation": "fromJson", "options": {}}}
+  ],
+  "connections": {
+    "Start": {"main": [[{"node": "Page", "type": "main", "index": 0}]]},
+    "Page": {"main": [[{"node": "Extract", "type": "main", "index": 0}]]},
+    "Extract": {"main": [[{"node": "Summary", "type": "main", "index": 0}]]},
+    "Summary": {"main": [[{"node": "To JSON file", "type": "main", "index": 0}]]},
+    "To JSON file": {"main": [[{"node": "Read back", "type": "main", "index": 0}]]}
+  },
+  "pinData": {
+    "Read back": [{"json": {"data": [{"html": "<p>Shop has 2 links</p>"}]}}]
+  }
+}

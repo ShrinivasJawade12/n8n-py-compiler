@@ -17,6 +17,8 @@ const CORE: &[(&str, &str)] = &[
     rt!("jsvalues.py"),
     rt!("jsobjects.py"),
     rt!("jsbuiltins.py"),
+    rt!("lodash.py"),
+    rt!("binary.py"),
     rt!("items.py"),
     rt!("params.py"),
     rt!("context.py"),
@@ -29,6 +31,9 @@ const CORE: &[(&str, &str)] = &[
 
 const FLOW: &[(&str, &str)] = &[rt!("nodes/flow.py"), rt!("nodes/conditions.py")];
 const DATA: &[(&str, &str)] = &[rt!("nodes/data.py")];
+const TRANSFORM: &[(&str, &str)] = &[rt!("nodes/transform.py")];
+const FILES: &[(&str, &str)] = &[rt!("nodes/files.py")];
+const HTML: &[(&str, &str)] = &[rt!("nodes/html.py")];
 const HTTP: &[(&str, &str)] = &[rt!("nodes/http.py")];
 const AI: &[(&str, &str)] = &[rt!("nodes/ai.py")];
 const SERVICES: &[(&str, &str)] = &[rt!("nodes/services.py")];
@@ -46,6 +51,15 @@ pub fn add(files: &mut BTreeMap<String, String>, modules: &BTreeSet<&str>, trigg
     }
     if modules.contains("data") {
         sets.push(DATA);
+    }
+    if modules.contains("transform") {
+        sets.push(TRANSFORM);
+    }
+    if modules.contains("files") {
+        sets.push(FILES);
+    }
+    if modules.contains("html") {
+        sets.push(HTML);
     }
     if modules.contains("http") {
         sets.push(HTTP);

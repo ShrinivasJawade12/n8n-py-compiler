@@ -104,6 +104,18 @@ class Execution:
         self.http = http  # optional httpx transport (tests inject a mock)
         self.outputs: dict[str, list[list[list[Item]]]] = {}  # keyed by node *name*
         self.state: dict[str, dict[str, Any]] = {}
+        # Respond to Webhook: the first response a Respond node produces. A webhook server waiting
+        # for it sets `responder` (a future) to answer the caller while the workflow goes on.
+        self.response: Optional[dict[str, Any]] = None
+        self.responder: Optional[asyncio.Future] = None
+
+    def respond(self, response: dict[str, Any]) -> None:
+        """Record the webhook response; only the first one counts, as in n8n."""
+        if self.response is not None:
+            return
+        self.response = response
+        if self.responder is not None and not self.responder.done():
+            self.responder.set_result(response)
 
     async def run(self, trigger: str, items: Optional[list[Any]] = None) -> Result:
         wf = self.workflow

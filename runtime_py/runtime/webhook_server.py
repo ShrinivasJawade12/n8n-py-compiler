@@ -4,12 +4,47 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from .engine import Execution, Workflow
+from .jsvalues import U, json_stringify
 from .nodes.triggers import webhook_items
 
 _background: set = set()  # keep references to fire-and-forget executions
+
+
+def to_http(response: dict[str, Any]) -> Response:
+    """A Respond to Webhook response, written as n8n writes it: bytes raw, strings as text
+    (Express `res.send`), anything else as JSON, no body when there is none."""
+    body, headers, status = response.get("body", U), dict(response.get("headers") or {}), int(response.get("statusCode") or 200)
+    if isinstance(body, bytes):
+        return Response(body, status_code=status, headers=headers)
+    if body is U or body is None and "body" not in response:
+        return Response(b"", status_code=status, headers=headers)
+    if isinstance(body, str):
+        headers.setdefault("content-type", "text/html; charset=utf-8")
+        return Response(body.encode("utf-8"), status_code=status, headers=headers)
+    headers.setdefault("content-type", "application/json; charset=utf-8")
+    return Response(json_stringify(body).encode("utf-8"), status_code=status, headers=headers)
+
+
+async def _respond_via_node(ex: Execution, h: dict[str, Any], items: list) -> Response:
+    """Webhook "Using 'Respond to Webhook' Node": answer as soon as a Respond node runs and let
+    the workflow finish in the background; if it ends without one, an empty response with the
+    webhook's status code; if it fails first, n8n's 500."""
+    import asyncio
+
+    ex.responder = asyncio.get_running_loop().create_future()
+    task = asyncio.get_running_loop().create_task(ex.run(h["node"], items))
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    await asyncio.wait({task, ex.responder}, return_when=asyncio.FIRST_COMPLETED)
+    if ex.responder.done():
+        return to_http(ex.responder.result())
+    result = task.result()
+    if result.error:
+        return JSONResponse({"message": "Error in workflow"}, status_code=500)
+    return Response(b"", status_code=h.get("response_code", 200))
 
 
 def build_app(workflow: Workflow, hooks: list[dict[str, Any]], make_execution: Callable[[], Execution] | None = None) -> FastAPI:
@@ -31,6 +66,8 @@ def build_app(workflow: Workflow, hooks: list[dict[str, Any]], make_execution: C
                 _background.add(task)
                 task.add_done_callback(_background.discard)
                 return JSONResponse({"message": "Workflow was started"}, status_code=h.get("response_code", 200))
+            if h["response_mode"] == "responseNode":
+                return await _respond_via_node(ex, h, items)
             result = await ex.run(h["node"], items)
             if result.error:
                 return JSONResponse({"message": "Error in workflow"}, status_code=500)

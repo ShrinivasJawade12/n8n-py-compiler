@@ -68,7 +68,11 @@ const SYNTAX_CHECK: &str = "import ast, pathlib, sys\nbad = []\nfor p in sorted(
 
 /// Import module names for pip packages.
 fn import_name(pkg: &str) -> &str {
-    pkg
+    match pkg {
+        "beautifulsoup4" => "bs4",
+        "charset-normalizer" => "charset_normalizer",
+        p => p,
+    }
 }
 
 pub fn validate(dir: &Path, packages: &[&str]) -> Vec<Check> {

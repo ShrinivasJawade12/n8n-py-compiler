@@ -97,6 +97,7 @@ fn lower_node(i: usize, n: RawNode, diags: &mut Vec<Diagnostic>) -> WorkflowNode
             parameters.push(WorkflowParameter { name: k, value });
         }
     }
+    html_template_resolvables(&n.node_type, &mut parameters, &name, diags);
     let credentials = n
         .credentials
         .unwrap_or_default()
@@ -136,6 +137,45 @@ fn lower_node(i: usize, n: RawNode, diags: &mut Vec<Diagnostic>) -> WorkflowNode
         notes: n.notes,
         webhook_id: n.webhook_id,
     }
+}
+
+/// The HTML node's "Generate HTML template" resolves `{{ … }}` placeholders itself, in a plain
+/// (not `=`-prefixed) string, as `String(value)` (n8n `resolveExpressions`). Each placeholder is
+/// added as an expression in the synthetic parameter `__resolvables`, in order; the runtime puts
+/// the values back into the raw text.
+fn html_template_resolvables(node_type: &str, params: &mut Vec<WorkflowParameter>, node: &str, diags: &mut Vec<Diagnostic>) {
+    if node_type != "n8n-nodes-base.html" {
+        return;
+    }
+    let op = params.iter().find(|p| p.name == "operation").map(|p| &p.value);
+    if !matches!(op, None | Some(ParamValue::Str(_))) {
+        return;
+    }
+    if let Some(ParamValue::Str(o)) = op {
+        if o != "generateHtmlTemplate" {
+            return;
+        }
+    }
+    let Some(ParamValue::Str(html)) = params.iter().find(|p| p.name == "html").map(|p| &p.value) else { return };
+    let mut found = Vec::new();
+    let mut rest = html.as_str();
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else { break };
+        found.push(rest[start..start + 2 + end + 2].to_string());
+        rest = &after[end + 2..];
+    }
+    if found.is_empty() {
+        return;
+    }
+    let list = found
+        .iter()
+        .enumerate()
+        .map(|(i, r)| lower_value(&Value::String(format!("={r}")), node, &format!("html{{{{{i}}}}}"), diags))
+        .collect();
+    let texts = found.into_iter().map(ParamValue::Str).collect();
+    params.push(WorkflowParameter { name: "__resolvables".into(), value: ParamValue::List(list) });
+    params.push(WorkflowParameter { name: "__resolvable_texts".into(), value: ParamValue::List(texts) });
 }
 
 fn lower_value(v: &Value, node: &str, path: &str, diags: &mut Vec<Diagnostic>) -> ParamValue {

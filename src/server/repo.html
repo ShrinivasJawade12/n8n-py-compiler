@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>n8n2py — code graph</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --ink: #1d2330; --muted: #5f6b7a; --line: #dfe3e8;
+    --accent: #2f5bd3; --ok: #1f7a45; --warn: #9a6200; --bad: #b3261e; --info: #3d5a80;
+    --info-bg: #e8eef7; --hl: #fff4c2;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px; color: var(--ink);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171c; --panel: #1c2027; --ink: #e6e9ee; --muted: #9aa4b2; --line: #2e343d; --accent: #7aa2ff;
+      --ok: #6fcf97; --warn: #f2c14e; --bad: #ff8a80; --info: #9db7e0; --info-bg: #1f2a3a; --hl: #3a3416; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); height: 100vh; display: grid; grid-template-rows: auto 1fr; }
+  header { padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; }
+  .muted { color: var(--muted); }
+  main { display: grid; grid-template-columns: 300px minmax(0, 1fr) minmax(0, 1fr); gap: 10px; padding: 10px; min-height: 0; }
+  @media (max-width: 1100px) { main { grid-template-columns: 240px minmax(0, 1fr); } #srcPane { grid-column: 1 / -1; } }
+  .pane { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .pane h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 10px 12px 6px; }
+  #search { margin: 0 10px 8px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit; }
+  #tree { overflow: auto; padding-bottom: 8px; }
+  .file { padding: 6px 12px 2px; font-weight: 600; font-size: 12px; color: var(--muted); word-break: break-all; }
+  .fn { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: inherit; padding: 3px 12px 3px 22px; cursor: pointer; font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+  .fn:hover, .fn.sel { background: var(--info-bg); }
+  .fn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .tabs { display: flex; gap: 4px; padding: 8px 10px; align-items: center; flex-wrap: wrap; }
+  .tab { font: inherit; padding: 5px 14px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
+  .tab.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+  #title { margin-left: 8px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; word-break: break-all; }
+  #view { overflow: auto; flex: 1; border-top: 1px solid var(--line); background: var(--bg); }
+  #view svg { display: block; }
+  #view text { font-size: 12px; fill: var(--ink); pointer-events: none; }
+  #view .lbl { font-size: 11px; fill: var(--muted); }
+  #view g.node { cursor: pointer; }
+  #view g.node:hover .shape, #view g.node.sel .shape { stroke-width: 3.5; }
+  #view g.node:focus-visible .shape { stroke: var(--accent); }
+  #view svg.blocks text { fill: #fff; font-weight: 600; }
+  #view svg.blocks text.ty { font-weight: 400; opacity: .85; }
+  #view svg.blocks text.arm { font-size: 11px; }
+  #view svg.blocks g.node.sel > .shape, #view svg.blocks g.node:hover > .shape { stroke: #ffd400; stroke-width: 3; }
+  #src { overflow: auto; flex: 1; margin: 0; font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; line-height: 1.5; border-top: 1px solid var(--line); }
+  #src div { white-space: pre; padding: 0 10px 0 0; }
+  #src span.no { display: inline-block; width: 4.5em; text-align: right; padding-right: 10px; color: var(--muted); user-select: none; }
+  #src div.fnr { background: var(--info-bg); }
+  #src div.hit { background: var(--hl); }
+  .empty { padding: 20px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header><h1>Code graph</h1><span id="root" class="muted"></span><span id="counts" class="muted"></span></header>
+<main>
+  <section class="pane" aria-label="Files and functions">
+    <h2>Functions</h2>
+    <input id="search" type="search" placeholder="Filter functions or files" aria-label="Filter functions or files">
+    <div id="tree"></div>
+  </section>
+  <section class="pane" aria-label="Graph">
+    <div class="tabs" role="tablist">
+      <button class="tab on" id="tChart" role="tab" aria-selected="true">Flowchart</button>
+      <button class="tab" id="tBlocks" role="tab" aria-selected="false">Blocks</button>
+      <span id="title"></span>
+    </div>
+    <div id="view"><p class="empty">Pick a function on the left.</p></div>
+  </section>
+  <section class="pane" id="srcPane" aria-label="Source">
+    <h2 id="srcTitle">Source</h2>
+    <div id="src"></div>
+  </section>
+</main>
+<script>
+// The graph is computed by n8n2py (Rust); this script only shows it.
+const DATA = /*GRAPH_DATA*/null;
+const $ = (id) => document.getElementById(id);
+let cur = null, blocks = false, shownFile = null;
+
+function render() {
+  $("root").textContent = DATA.root;
+  $("counts").textContent = `${DATA.counts.functions} functions in ${DATA.files.length} Python files` + (DATA.truncated ? " (limit reached: not all shown)" : "");
+  const q = $("search").value.toLowerCase();
+  const tree = $("tree"); tree.replaceChildren();
+  let firstBtn = null;
+  for (const f of DATA.files) {
+    const fns = f.functions.filter((fn) => !q || fn.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q));
+    if (!fns.length) continue;
+    const h = document.createElement("div"); h.className = "file"; h.textContent = f.path; tree.append(h);
+    for (const fn of fns) {
+      const b = document.createElement("button"); b.className = "fn"; b.textContent = fn.name;
+      b.title = `${fn.signature}  (line ${fn.line})`;
+      b.addEventListener("click", () => pick(f, fn, b));
+      if (cur && cur.fn === fn) b.classList.add("sel");
+      tree.append(b); firstBtn = firstBtn || [f, fn, b];
+    }
+  }
+  if (!tree.children.length) tree.innerHTML = '<p class="empty">No functions match.</p>';
+  if (!cur && firstBtn) pick(...firstBtn);
+}
+
+function pick(f, fn, btn) {
+  cur = { f, fn };
+  for (const b of document.querySelectorAll(".fn.sel")) b.classList.remove("sel");
+  if (btn) btn.classList.add("sel");
+  $("title").textContent = fn.signature;
+  showGraph();
+  showSource(fn.line, fn.end_line);
+}
+
+function showGraph() {
+  if (!cur) return;
+  const svg = blocks ? cur.fn.blocks_svg : cur.fn.flowchart_svg;
+  $("view").innerHTML = svg || '<p class="empty">This function has no statements to draw.</p>';
+  for (const g of $("view").querySelectorAll("[data-node]")) {
+    const go = () => {
+      for (const s of $("view").querySelectorAll(".sel")) s.classList.remove("sel");
+      g.classList.add("sel");
+      const line = cur.fn.lines[g.dataset.node];
+      if (line) showSource(cur.fn.line, cur.fn.end_line, line);
+    };
+    g.addEventListener("click", go);
+    g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
+  }
+}
+
+function showSource(from, to, hit) {
+  const box = $("src");
+  if (shownFile !== cur.f) {
+    shownFile = cur.f; box.replaceChildren();
+    cur.f.source.split("\n").forEach((text, i) => {
+      const d = document.createElement("div"); d.dataset.line = i + 1;
+      const n = document.createElement("span"); n.className = "no"; n.textContent = i + 1;
+      d.append(n, text); box.append(d);
+    });
+  }
+  $("srcTitle").textContent = cur.f.path;
+  for (const d of box.children) {
+    const n = +d.dataset.line;
+    d.classList.toggle("fnr", n >= from && n <= to);
+    d.classList.toggle("hit", n === hit);
+  }
+  const target = box.children[(hit || from) - 1];
+  if (target) target.scrollIntoView({ block: hit ? "center" : "start" });
+}
+
+function tab(b) {
+  blocks = b;
+  $("tChart").classList.toggle("on", !b); $("tChart").setAttribute("aria-selected", String(!b));
+  $("tBlocks").classList.toggle("on", b); $("tBlocks").setAttribute("aria-selected", String(b));
+  showGraph();
+}
+$("tChart").addEventListener("click", () => tab(false));
+$("tBlocks").addEventListener("click", () => tab(true));
+$("search").addEventListener("input", render);
+if (DATA && DATA.files.length) render();
+else $("tree").innerHTML = '<p class="empty">No Python functions found in this folder.</p>';
+</script>
+</body>
+</html>

@@ -46,8 +46,32 @@
   #files div:hover, #files div.sel { background: var(--info-bg); }
   pre { margin: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 12px; overflow: auto;
         max-height: 520px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; line-height: 1.45; }
-  #graph { width: 100%; height: 340px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
-  #graph text { font-size: 11px; fill: var(--ink); }
+  .flow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+  @media (max-width: 900px) { .flow { grid-template-columns: 1fr; } }
+  #chartWrap { border: 1px solid var(--line); border-radius: 6px; background: var(--bg); overflow: auto; max-height: 640px; }
+  #chartWrap svg { display: block; }
+  #chartWrap text { font-size: 12px; fill: var(--ink); pointer-events: none; }
+  #chartWrap .lbl { font-size: 11px; fill: var(--muted); }
+  #chartWrap g.node { cursor: pointer; }
+  #chartWrap g.node:hover .shape, #chartWrap g.node.sel .shape { stroke-width: 3.5; }
+  #chartWrap g.node:focus { outline: none; }
+  #chartWrap g.node:focus-visible .shape { stroke: var(--accent); }
+  #nodeCode { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  #nodeCode pre { flex: 1; max-height: 560px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #nodeCode .head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .tabs { display: flex; gap: 4px; margin-bottom: 6px; }
+  .tab { background: transparent; color: var(--muted); border-color: var(--line); padding: 5px 14px; }
+  .tab.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+  #blocksWrap { height: 600px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin: 0 0 8px; }
+  .legend svg { vertical-align: middle; margin-right: 4px; }
+  .legend path { fill: var(--panel); stroke: var(--muted); stroke-width: 1.2; }
+  #blocksWrap { overflow: auto; background: var(--bg); }
+  #blocksWrap text { font-size: 12px; fill: #fff; pointer-events: none; font-weight: 600; }
+  #blocksWrap text.ty { font-weight: 400; opacity: .85; }
+  #blocksWrap text.arm { fill: #fff; font-size: 11px; font-weight: 600; }
+  #blocksWrap g.node { cursor: pointer; }
+  #blocksWrap g.node.sel > .shape, #blocksWrap g.node:hover > .shape { stroke: #ffd400; stroke-width: 3; }
   .stages { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
   .stage { padding: 4px 10px; border-radius: 12px; font-size: 12px; border: 1px solid var(--line); color: var(--muted); }
   .stage.active { border-color: var(--accent); color: var(--accent); font-weight: 600; }
@@ -71,7 +95,24 @@
   <section id="secPreview" class="hidden">
     <h2>2 · Structure and compatibility</h2>
     <div class="row" id="summary"></div>
-    <svg id="graph" role="img" aria-label="Workflow graph"></svg>
+    <div class="legend">
+      <span><svg width="34" height="18"><path d="M9,2 H25 A7,7 0 0 1 25,16 H9 A7,7 0 0 1 9,2 Z"/></svg>Start / End, trigger</span>
+      <span><svg width="34" height="18"><path d="M8,2 H32 L26,16 H2 Z"/></svg>Input / output (HTTP, services, AI)</span>
+      <span><svg width="34" height="18"><path d="M2,2 H32 V16 H2 Z"/></svg>Process (data)</span>
+      <span><svg width="34" height="18"><path d="M17,1 L33,9 L17,17 L1,9 Z"/></svg>Decision (IF, Switch, Filter)</span>
+      <span><svg width="34" height="18"><path d="M7,2 H27 L32,9 L27,16 H7 L2,9 Z"/></svg>Loop / merge / wait</span>
+    </div>
+    <div class="flow">
+      <div>
+        <div class="tabs" role="tablist">
+          <button role="tab" id="tabChart" class="tab on" aria-selected="true">Flowchart</button>
+          <button role="tab" id="tabBlocks" class="tab" aria-selected="false">Blocks</button>
+        </div>
+        <div id="chartWrap"></div>
+        <div id="blocksWrap" class="hidden"></div>
+      </div>
+      <div id="nodeCode"><p class="muted">Click a shape in the flowchart to see the Python it compiles to.</p></div>
+    </div>
     <table style="margin-top:12px"><thead><tr><th>Node</th><th>n8n type</th><th>Version</th><th>Compiles to</th><th>Status</th><th>Problems</th></tr></thead>
       <tbody id="nodes"></tbody></table>
     <div id="diags"></div>
@@ -171,44 +212,39 @@ function renderPreview(a, wf) {
   drawGraph(a, wf);
 }
 
-function drawGraph(a, wf) {
-  const svg = $("graph"); svg.replaceChildren();
-  const NS = "http://www.w3.org/2000/svg";
-  const byName = {}; for (const n of (wf.nodes || [])) byName[n.name] = n;
-  const status = {}; const nameOf = {};
-  for (const n of a.nodes) { status[n.id] = n.status; nameOf[n.id] = n.name; }
-  const pos = {};
-  a.nodes.forEach((n, i) => {
-    const p = byName[n.name] && Array.isArray(byName[n.name].position) ? byName[n.name].position : [i * 220, 0];
-    pos[n.id] = { x: p[0], y: p[1] };
-  });
-  const xs = Object.values(pos).map(p => p.x), ys = Object.values(pos).map(p => p.y);
-  if (!xs.length) return;
-  const minX = Math.min(...xs) - 40, minY = Math.min(...ys) - 60, w = Math.max(...xs) - minX + 200, h = Math.max(...ys) - minY + 100;
-  svg.setAttribute("viewBox", `${minX} ${minY} ${w} ${h}`);
-  const css = getComputedStyle(document.documentElement);
-  const col = { converted: css.getPropertyValue("--ok"), partial: css.getPropertyValue("--warn"), stub: css.getPropertyValue("--warn"), unsupported: css.getPropertyValue("--bad") };
-  const NW = 150, NH = 40;
-  for (const [src, , dst] of a.edges) {
-    if (!pos[src] || !pos[dst]) continue;
-    const x1 = pos[src].x + NW, y1 = pos[src].y + NH / 2, x2 = pos[dst].x, y2 = pos[dst].y + NH / 2, mx = (x1 + x2) / 2;
-    const p = document.createElementNS(NS, "path");
-    p.setAttribute("d", `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`);
-    p.setAttribute("fill", "none"); p.setAttribute("stroke", css.getPropertyValue("--muted")); p.setAttribute("stroke-width", "1.5");
-    svg.append(p);
+// Both pictures (flowchart and blocks) are drawn by the Rust server (src/server/views.rs); the
+// page only shows them and links a click on a node to its generated code.
+let analysis = null;
+function drawGraph(a) {
+  analysis = a;
+  $("chartWrap").innerHTML = a.flowchart_svg || "";
+  $("blocksWrap").innerHTML = a.blocks_svg || "";
+  for (const g of document.querySelectorAll("#chartWrap [data-node], #blocksWrap [data-node]")) {
+    const pick = (ev) => { ev.stopPropagation(); selectNode(g.dataset.node); };
+    g.addEventListener("click", pick);
+    g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(ev); } });
   }
-  for (const id of Object.keys(pos)) {
-    const g = document.createElementNS(NS, "g");
-    const r = document.createElementNS(NS, "rect");
-    r.setAttribute("x", pos[id].x); r.setAttribute("y", pos[id].y); r.setAttribute("width", NW); r.setAttribute("height", NH); r.setAttribute("rx", 6);
-    r.setAttribute("fill", css.getPropertyValue("--panel")); r.setAttribute("stroke", col[status[id]] || css.getPropertyValue("--muted")); r.setAttribute("stroke-width", "2");
-    const t = document.createElementNS(NS, "text");
-    t.setAttribute("x", pos[id].x + 8); t.setAttribute("y", pos[id].y + NH / 2 + 4);
-    const label = nameOf[id]; t.textContent = label.length > 22 ? label.slice(0, 21) + "…" : label;
-    const title = document.createElementNS(NS, "title"); title.textContent = label + " — " + status[id];
-    g.append(r, t, title); svg.append(g);
-  }
+  const first = document.querySelector("#chartWrap [data-node]");
+  if (first) selectNode(first.dataset.node);
 }
+
+function selectNode(id) {
+  const n = analysis.nodes.find((x) => x.id === id); if (!n) return;
+  for (const g of document.querySelectorAll("[data-node]")) g.classList.toggle("sel", g.dataset.node === id);
+  const box = $("nodeCode"); box.replaceChildren();
+  box.append(el("div", { class: "head" }, el("strong", {}, n.name), el("span", { class: "muted" }, n.type + " v" + n.version + " → " + n.op), badge(n.status)));
+  const notes = [...(n.problems || []), ...(n.differences || []).map(d => "Known difference: " + d)];
+  if (notes.length) { const ul = el("ul", { class: "plain" }); for (const x of notes) ul.append(el("li", {}, x)); box.append(ul); }
+  box.append(el("pre", {}, n.code || "(no code: this node is not generated)"));
+}
+
+function showTab(blocks) {
+  $("tabChart").classList.toggle("on", !blocks); $("tabChart").setAttribute("aria-selected", String(!blocks));
+  $("tabBlocks").classList.toggle("on", blocks); $("tabBlocks").setAttribute("aria-selected", String(blocks));
+  $("chartWrap").classList.toggle("hidden", blocks); $("blocksWrap").classList.toggle("hidden", !blocks);
+}
+$("tabChart").addEventListener("click", () => showTab(false));
+$("tabBlocks").addEventListener("click", () => showTab(true));
 
 $("go").addEventListener("click", async () => {
   if (!workflowText) return;

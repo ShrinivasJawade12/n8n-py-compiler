@@ -1,0 +1,20 @@
+{
+  "name": "08 respond to webhook",
+  "nodes": [
+    {"id": "1", "name": "Order Webhook", "type": "n8n-nodes-base.webhook", "typeVersion": 2.1, "position": [0, 0], "webhookId": "a1",
+     "parameters": {"httpMethod": "POST", "path": "orders", "responseMode": "responseNode", "options": {}}},
+    {"id": "2", "name": "Valid?", "type": "n8n-nodes-base.if", "typeVersion": 2.2, "position": [200, 0],
+     "parameters": {"conditions": {"options": {"caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2},
+       "conditions": [{"id": "c1", "leftValue": "={{ $json.body.qty }}", "rightValue": 0, "operator": {"type": "number", "operation": "gt"}}],
+       "combinator": "and"}, "options": {"looseTypeValidation": true}}},
+    {"id": "3", "name": "Accepted", "type": "n8n-nodes-base.respondToWebhook", "typeVersion": 1.1, "position": [400, -100],
+     "parameters": {"respondWith": "json", "responseBody": "={{ { \"status\": \"accepted\", \"qty\": $json.body.qty } }}", "options": {"responseCode": 201}}},
+    {"id": "4", "name": "Rejected", "type": "n8n-nodes-base.respondToWebhook", "typeVersion": 1.1, "position": [400, 100],
+     "parameters": {"respondWith": "text", "responseBody": "quantity must be positive", "options": {"responseCode": 422}}}
+  ],
+  "connections": {
+    "Order Webhook": {"main": [[{"node": "Valid?", "type": "main", "index": 0}]]},
+    "Valid?": {"main": [[{"node": "Accepted", "type": "main", "index": 0}], [{"node": "Rejected", "type": "main", "index": 0}]]}
+  },
+  "settings": {"executionOrder": "v1"}
+}

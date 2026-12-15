@@ -21,7 +21,7 @@ pub struct Deps {
 
 pub fn capability(op: &str) -> Option<&'static str> {
     Some(match op {
-        "trigger.webhook" | "integration.respond_to_webhook" => "http_server",
+        "trigger.webhook" | "flow.respond_to_webhook" => "http_server",
         "trigger.schedule" => "scheduler",
         "http.request" | "integration.slack" | "integration.google_sheets" => "http_client",
         "integration.postgres" => "postgres",

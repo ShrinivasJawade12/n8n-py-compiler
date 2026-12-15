@@ -16,7 +16,9 @@
 //! - `GET  /api/jobs/{id}/zip`         the generated project as a ZIP
 //! - `GET  /api/jobs/{id}/report`      migration_report.json
 
+pub mod views;
 use crate::backend::BackendOptions;
+use crate::backend::NodeStatus;
 use crate::optimize::OptOptions;
 use crate::pipeline::{self, CompileOptions};
 use serde_json::{json, Value};
@@ -184,6 +186,20 @@ fn flag(q: &HashMap<String, String>, k: &str, default: bool) -> bool {
     q.get(k).map_or(default, |v| v == "1" || v == "true")
 }
 
+fn kind_str(k: crate::ir::schema::NodeKind) -> &'static str {
+    use crate::ir::schema::NodeKind::*;
+    match k {
+        Trigger => "trigger",
+        Action => "action",
+        Condition => "condition",
+        Transform => "transform",
+        Flow => "flow",
+        Integration => "integration",
+        Sub => "sub",
+        Unsupported => "unsupported",
+    }
+}
+
 /// Structure and per-node compatibility, without writing or running anything.
 pub fn analyze(src: &str) -> Value {
     let opts = CompileOptions { opt: OptOptions::on(), backend: BackendOptions::default(), validate: false, max_repairs: 0 };
@@ -197,14 +213,42 @@ pub fn analyze(src: &str) -> Value {
                 .nodes
                 .iter()
                 .map(|n| {
+                    // For the flowchart view: the node's shape (kind), its output labels and the
+                    // Python it compiled to.
+                    let irn = ir.nodes.iter().find(|x| x.id == n.id);
+                    let code = g.files.get(&format!("workflow/nodes/{}.py", crate::backend::module_name(&n.id)));
                     json!({"id": n.id, "name": n.name, "type": n.n8n_type, "version": n.type_version, "op": n.op,
-                           "status": n.status, "problems": n.problems})
+                           "status": n.status, "problems": n.problems, "differences": n.differences,
+                           "kind": irn.map(|x| x.kind), "outputs": irn.map(|x| x.outputs.clone()), "code": code})
                 })
                 .collect();
             let edges: Vec<Value> = ir.edges.iter().map(|e| json!([e.src, e.src_output, e.dst, e.dst_input])).collect();
+            let vnodes: Vec<views::ViewNode> = g
+                .nodes
+                .iter()
+                .map(|n| {
+                    let irn = ir.nodes.iter().find(|x| x.id == n.id);
+                    views::ViewNode {
+                        id: &n.id,
+                        name: &n.name,
+                        kind: irn.map_or("unsupported", |x| kind_str(x.kind)),
+                        status: match n.status {
+                            NodeStatus::Partial => "partial",
+                            NodeStatus::Stub => "stub",
+                            NodeStatus::Unsupported => "unsupported",
+                            NodeStatus::Converted => "converted",
+                        },
+                        type_label: format!("{} v{}", n.n8n_type.rsplit('.').next().unwrap_or(""), n.type_version),
+                        outputs: irn.map(|x| x.outputs.clone()).unwrap_or_default(),
+                        has_differences: !n.differences.is_empty(),
+                    }
+                })
+                .collect();
+            let vedges: Vec<views::ViewEdge> = ir.edges.iter().map(|e| (e.src.as_str(), e.src_output, e.dst.as_str())).collect();
             let opt: Vec<Value> = passes.iter().map(|p| serde_json::to_value(p).unwrap_or_default()).collect();
             json!({"name": ir.meta.name, "nodes": nodes, "edges": edges, "diagnostics": diags, "optimizations": opt,
-                   "blocked": g.blocking().len()})
+                   "blocked": g.blocking().len(),
+                   "flowchart_svg": views::flowchart_svg(&vnodes, &vedges), "blocks_svg": views::blocks_svg(&vnodes, &vedges)})
         }
         Err(e) => json!({ "error": e.to_string(), "diagnostics": diags }),
     }

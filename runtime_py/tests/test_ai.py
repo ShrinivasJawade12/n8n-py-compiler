@@ -307,3 +307,49 @@ def test_openai_node_v2_response(monkeypatch):
     b = p.requests[0]["body"]
     assert p.requests[0]["url"].endswith("/v1/responses") and b["store"] is True and b["parallel_tool_calls"] is True
     assert b["input"][0]["role"] == "system" and b["input"][1] == {"role": "user", "content": [{"type": "input_text", "text": "Hi"}]}
+
+
+def test_chat_model_default_models_by_version(monkeypatch):
+    """An export omits parameters left at their default; n8n 2.50.11 defaults per version."""
+    gem = {"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]}
+    cases = [("lmChatGoogleGemini", "googlePalmApi", 1.0, gem, "/models/gemini-2.5-flash:generateContent"),
+             ("lmChatGoogleGemini", "googlePalmApi", 1.2, gem, "/models/gemini-3-flash-preview:generateContent"),
+             ("lmChatDeepSeek", "deepSeekApi", 1.0, openai_msg("ok"), "deepseek-chat"),
+             ("lmChatDeepSeek", "deepSeekApi", 1.1, openai_msg("ok"), "deepseek-flash"),
+             ("lmChatOpenAi", "openAiApi", 1.1, openai_msg("ok"), "gpt-4o-mini")]
+    for kind, cred, version, reply, expect in cases:
+        p = Provider([reply])
+        nodes = agent_nodes(kind, {}, cred)
+        for n in nodes:
+            if n.name == "model":
+                n.version = version
+        r = run(nodes, [], {"agent": {"ai_languageModel": ["model"]}}, "agent", [{"chatInput": "x"}], p,
+                {f"CRED_{cred.upper()}_X_APIKEY": "k"}, monkeypatch)
+        assert r.error is None, (kind, version, r.error)
+        req = p.requests[0]
+        assert req["url"].endswith(expect) if kind == "lmChatGoogleGemini" else req["body"]["model"] == expect, (kind, version, req)
+
+
+def test_gemini_12_resource_locator_model(monkeypatch):
+    p = Provider([{"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]}])
+    nodes = agent_nodes("lmChatGoogleGemini", {"modelName": {"__rl": True, "mode": "id", "value": "models/gemini-3-pro"}}, "googlePalmApi")
+    for n in nodes:
+        if n.name == "model":
+            n.version = 1.2
+    r = run(nodes, [], {"agent": {"ai_languageModel": ["model"]}}, "agent", [{"chatInput": "x"}], p, {"CRED_GOOGLEPALMAPI_X_APIKEY": "g"}, monkeypatch)
+    assert r.error is None, r.error
+    assert p.requests[0]["url"].endswith("/models/gemini-3-pro:generateContent")
+
+
+def p_none(r):
+    return "agent" not in r.outputs  # refused before any request or output
+
+
+def test_azure_11_unsupported_options_are_refused(monkeypatch):
+    for params in ({"model": "d", "modelFamily": "anthropic"}, {"model": "d", "responsesApiEnabled": True},
+                   {"model": "d", "authentication": "azureEntraCognitiveServicesOAuth2Api"}):
+        nodes = agent_nodes("lmChatAzureOpenAi", params, "azureOpenAiApi")
+        r = run(nodes, [], {"agent": {"ai_languageModel": ["model"]}}, "agent", [{"chatInput": "x"}], Provider([]),
+                {"CRED_AZUREOPENAIAPI_X_APIKEY": "a"}, monkeypatch)
+        assert r.error is not None and "azure" in str(r.error).lower(), (params, r.error)
+        assert p_none(r), params

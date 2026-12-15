@@ -250,12 +250,20 @@ pub fn op_for(short: &str) -> Option<(NodeKind, &'static str)> {
         "set" => (Transform, "data.set"),
         "code" => (Transform, "data.code"),
         "splitOut" => (Transform, "data.split_out"),
+        "aggregate" => (Transform, "data.aggregate"),
+        "limit" => (Transform, "data.limit"),
+        "sort" => (Transform, "data.sort"),
+        "removeDuplicates" => (Transform, "data.remove_duplicates"),
+        "summarize" => (Transform, "data.summarize"),
+        "extractFromFile" => (Transform, "file.extract"),
+        "convertToFile" => (Transform, "file.convert"),
+        "html" => (Transform, "data.html"),
         "merge" => (Flow, "flow.merge"),
         "splitInBatches" => (Flow, "flow.loop"),
         "wait" => (Flow, "flow.wait"),
         "noOp" => (Flow, "flow.noop"),
         "stopAndError" => (Flow, "flow.stop_and_error"),
-        "respondToWebhook" => (Integration, "integration.respond_to_webhook"),
+        "respondToWebhook" => (Action, "flow.respond_to_webhook"),
         "postgres" => (Integration, "integration.postgres"),
         "mySql" => (Integration, "integration.mysql"),
         "slack" => (Integration, "integration.slack"),
@@ -279,12 +287,20 @@ pub const KNOWN_OPS: &[&str] = &[
     "data.set",
     "data.code",
     "data.split_out",
+    "data.aggregate",
+    "data.limit",
+    "data.sort",
+    "data.remove_duplicates",
+    "file.extract",
+    "file.convert",
+    "data.html",
+    "data.summarize",
     "flow.merge",
     "flow.loop",
     "flow.wait",
     "flow.stop_and_error",
     "flow.noop",
-    "integration.respond_to_webhook",
+    "flow.respond_to_webhook",
     "integration.postgres",
     "integration.mysql",
     "integration.slack",
@@ -382,6 +398,13 @@ fn output_labels(n: &WorkflowNode) -> Vec<String> {
             }
         }
         "switch" => switch_outputs(n),
+        // 1.3 always has a second "response" output; from 1.4 only with "Enable Response Output".
+        "respondToWebhook"
+            if n.type_version == 1.3
+                || (n.type_version >= 1.4 && n.param("enableResponseOutput").is_some_and(|b| matches!(b, ParamValue::Bool(true)))) =>
+        {
+            v(&["main", "response"])
+        }
         "textClassifier" if n.node_type.starts_with(catalog::AI_PACKAGE) => classifier_outputs(n),
         "sentimentAnalysis" if n.node_type.starts_with(catalog::AI_PACKAGE) => sentiment_outputs(n),
         _ => v(&["main"]),

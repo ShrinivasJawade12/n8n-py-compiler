@@ -60,6 +60,23 @@ n8n ships new node types and node versions often. Keep n8n2py current like this:
 8. Tests: `runtime_py/tests/test_<module>.py` with `httpx.MockTransport` simulating the API
    (assert URL, auth header, body, and output items); a fixture workflow under
    `tests/fixtures/` when the node affects control flow.
+9. Item-list nodes: add the node to `item_mode` in `src/analysis/items.rs` (subset/reorder →
+   `Route`, many-to-one → `AllItems`); the default `OneToOne` is wrong for them.
+10. Use `runtime/lodash.py` (`get`, `has`, `set_`, `pick`, `is_equal`, `lt`, `js_object`,
+    `SameValueZero`) wherever n8n's source calls lodash or builds a JS `Map`/object: Python's
+    own `==`, `<` and dict order differ from JavaScript's.
+
+**Check against n8n's own tests (do this for every node that has them)**
+n8n keeps test workflows next to many nodes (`packages/nodes-base/nodes/<Node>/test/*.json`),
+with the output n8n produced pinned per node. Get them with a sparse checkout of the n8n tag
+the sync reports, then:
+
+    python tools/n8n_node_tests.py <n8n>/packages/nodes-base/nodes/<Folder>
+
+Add the node's runtime function to `RUNTIME` in that script. Every workflow must PASS; SKIP
+means a node in it has no runtime yet. n8n's harness ignores key order and some pins are older
+than the current code, so key order is checked only with `--strict-order`; when that disagrees,
+the current source decides.
 
 ## Rules (never break these)
 

@@ -1,0 +1,24 @@
+{
+  "name": "07 transform nodes",
+  "nodes": [
+    {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "typeVersion": 1, "position": [0, 0], "parameters": {}},
+    {"id": "2", "name": "Orders", "type": "n8n-nodes-base.code", "typeVersion": 2, "position": [200, 0],
+     "parameters": {"jsCode": "return [\n  {region: 'EU', customer: 'b', amount: 30},\n  {region: 'US', customer: 'a', amount: 10},\n  {region: 'EU', customer: 'a', amount: 20},\n  {region: 'EU', customer: 'b', amount: 30},\n  {region: 'US', customer: 'c', amount: 5}\n].map(json => ({json}));"}},
+    {"id": "3", "name": "Dedupe", "type": "n8n-nodes-base.removeDuplicates", "typeVersion": 2, "position": [400, 0], "parameters": {}},
+    {"id": "4", "name": "By Amount", "type": "n8n-nodes-base.sort", "typeVersion": 1, "position": [600, 0],
+     "parameters": {"sortFieldsUi": {"sortField": [{"fieldName": "amount", "order": "descending"}]}, "options": {}}},
+    {"id": "5", "name": "Top 3", "type": "n8n-nodes-base.limit", "typeVersion": 1, "position": [800, 0], "parameters": {"maxItems": 3}},
+    {"id": "6", "name": "Customers", "type": "n8n-nodes-base.aggregate", "typeVersion": 1, "position": [1000, 0],
+     "parameters": {"fieldsToAggregate": {"fieldToAggregate": [{"fieldToAggregate": "customer"}]}, "options": {}}},
+    {"id": "7", "name": "Per Region", "type": "n8n-nodes-base.summarize", "typeVersion": 1.1, "position": [600, 200],
+     "parameters": {"fieldsToSplitBy": "region", "fieldsToSummarize": {"values": [{"aggregation": "sum", "field": "amount"}, {"aggregation": "countUnique", "field": "customer"}]}, "options": {}}}
+  ],
+  "connections": {
+    "Start": {"main": [[{"node": "Orders", "type": "main", "index": 0}]]},
+    "Orders": {"main": [[{"node": "Dedupe", "type": "main", "index": 0}]]},
+    "Dedupe": {"main": [[{"node": "By Amount", "type": "main", "index": 0}, {"node": "Per Region", "type": "main", "index": 0}]]},
+    "By Amount": {"main": [[{"node": "Top 3", "type": "main", "index": 0}]]},
+    "Top 3": {"main": [[{"node": "Customers", "type": "main", "index": 0}]]}
+  },
+  "settings": {"executionOrder": "v1"}
+}

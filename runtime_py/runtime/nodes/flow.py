@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import json
 from typing import Any
 
 from ..engine import NodeContext
@@ -299,3 +300,94 @@ async def stop_and_error(ctx: NodeContext, inputs: Outputs, params: dict, versio
         msg = to_str(obj.get("message", "Error")) if isinstance(obj, dict) else to_str(obj)
         raise StopAndError(msg)
     raise StopAndError(to_str(ctx.param(params, "errorMessage", first, 0, "")))
+
+
+# ----------------------------------------------------------------------------- Respond to Webhook
+_WEBHOOK_TYPES = {"n8n-nodes-base.webhook", "n8n-nodes-base.formTrigger", "@n8n/n8n-nodes-langchain.chatTrigger", "n8n-nodes-base.wait"}
+
+
+def _ancestor_types(ctx: NodeContext) -> set[str]:
+    wf, seen, todo = ctx.ex.workflow, set(), [ctx.spec.id]
+    while todo:
+        cur = todo.pop()
+        for src, _o, dst, _i in wf.edges:
+            if dst == cur and src not in seen:
+                seen.add(src)
+                todo.append(src)
+    return {wf.nodes[n].type for n in seen}  # getParentNodes lists disabled nodes too
+
+
+async def respond_to_webhook(ctx: NodeContext, inputs: Outputs, params: dict, version: float) -> Outputs:
+    """n8n 2.50.11 RespondToWebhook.node.ts (parameters are read for item 0)."""
+    import base64
+
+    from .. import lodash
+    from ..jsvalues import to_json_value
+
+    items = inputs[0]
+    first = items[0] if items else None
+
+    def p(path: str, default: Any = None) -> Any:
+        return to_json_value(ctx.param(params, path, first, 0, default))
+
+    if version >= 1.1 and not (_ancestor_types(ctx) & _WEBHOOK_TYPES):
+        raise JSError("No Webhook node found in the workflow")
+    opts = p("options", {}) or {}
+    headers: dict[str, str] = {}
+    for h in ((opts.get("responseHeaders") or {}).get("entries") or []):
+        headers[to_str(h.get("name")).lower()] = to_str(h.get("value"))
+    status = opts.get("responseCode") or 200
+    body: Any = U
+    respond_with = p("respondWith", "firstIncomingItem")
+    if respond_with == "json":
+        raw = p("responseBody", '{\n  "myField": "value"\n}')
+        if raw:
+            if isinstance(raw, (dict, list)):
+                body = raw
+            else:
+                try:
+                    body = json.loads(raw)
+                except ValueError as e:
+                    raise JSError(f"Invalid JSON in 'Response Body' field: {e}") from e
+    elif respond_with == "allIncomingItems":
+        rows = [it.json for it in items]
+        body = lodash.set_({}, opts["responseKey"], rows) if opts.get("responseKey") else rows
+    elif respond_with == "firstIncomingItem":
+        if first is None:
+            raise JSError("Cannot read properties of undefined (reading 'json')")
+        body = lodash.set_({}, opts["responseKey"], first.json) if opts.get("responseKey") else first.json
+    elif respond_with == "text":
+        body = p("responseBody", "")
+    elif respond_with == "binary":
+        if first is None or first.binary is None:
+            raise JSError("No binary data exists on the first item!")
+        if p("responseDataSource", "automatically") == "set":
+            prop = p("inputFieldName", "data")
+        else:
+            if not first.binary:
+                raise JSError("No binary data exists on the first item!")
+            prop = next(iter(first.binary))
+        b = first.binary.get(prop)
+        if not b:
+            raise JSError(f"This operation expects the node's input data to contain a binary file '{prop}', but none was found")
+        body = base64.b64decode(b.get("data", ""))
+        headers["content-length"] = str(len(body))
+        headers.setdefault("content-type", b.get("mimeType", "application/octet-stream"))
+    elif respond_with == "redirect":
+        headers["location"] = to_str(p("redirectURL", ""))
+        status = opts["responseCode"] if opts.get("responseCode") is not None else 307
+    elif respond_with == "jwt":
+        raise Unsupported("Respond to Webhook with a JWT token")
+    elif respond_with != "noData":
+        raise JSError(f'The Response Data option "{respond_with}" is not supported!')
+    response = {"body": body, "headers": headers, "statusCode": status}
+    ctx.ex.respond(response)
+    passed = [_pass(ctx, it) for it in items]
+    if version == 1.3 or (version >= 1.4 and p("enableResponseOutput", False)):
+        shown = dict(response)
+        if isinstance(body, bytes):
+            shown["body"] = {"type": "Buffer", "data": list(body)}
+        elif body is U:
+            shown.pop("body")
+        return [passed, [ctx.new_item({"response": shown}, None)]]
+    return [passed]

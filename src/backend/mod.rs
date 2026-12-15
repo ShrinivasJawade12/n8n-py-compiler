@@ -59,6 +59,10 @@ pub struct NodeReport {
     pub status: NodeStatus,
     pub module: String,
     pub problems: Vec<String>,
+    /// Converted, but the output is known not to match n8n exactly (e.g. PDF text extraction
+    /// by a different library). The migration cannot be reported as SUCCESS.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub differences: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -121,6 +125,7 @@ pub fn generate(ir: &IrWorkflow, opts: &BackendOptions) -> Generated {
             n8n_type: n.source.n8n_type.clone(),
             type_version: n.source.type_version,
             op: n.op.clone(),
+            differences: if status == NodeStatus::Converted { converters::known_differences(n) } else { vec![] },
             status,
             module,
             problems,
