@@ -8,6 +8,7 @@ pub mod jsxlate;
 pub mod optimize;
 pub mod pipeline;
 pub mod repair;
+pub mod repograph;
 pub mod server;
 pub mod validate;
 pub mod zipout;

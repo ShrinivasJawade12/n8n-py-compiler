@@ -57,6 +57,17 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Draw every Python function in a folder as a flowchart and as blocks, beside its source,
+    /// in one HTML page (nothing in the folder is run)
+    Graph {
+        folder: String,
+        /// The HTML page to write
+        #[arg(short, long, default_value = "code-graph.html")]
+        out: String,
+        /// Also write the graph as JSON to this file
+        #[arg(long)]
+        json: Option<String>,
+    },
     /// Start the local web UI on 127.0.0.1 and open it in the browser
     Ui {
         /// Port to listen on (0 = any free port)
@@ -78,6 +89,7 @@ fn main() -> ExitCode {
         }
         Cmd::Ui { port, no_browser } => ui(port, no_browser),
         Cmd::Coverage { json } => coverage(json),
+        Cmd::Graph { folder, out, json } => graph(&folder, &out, json.as_deref()),
     }
 }
 
@@ -120,6 +132,29 @@ fn ui(port: u16, no_browser: bool) -> ExitCode {
     }
     // Job folders live under the OS temp directory (n8n2py-ui-<pid>).
     server.serve(&listener);
+    ExitCode::SUCCESS
+}
+
+fn graph(folder: &str, out: &str, json_out: Option<&str>) -> ExitCode {
+    let g = match n8n2py::repograph::repo_graph(std::path::Path::new(folder)) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(j) = json_out {
+        if let Err(e) = std::fs::write(j, serde_json::to_string_pretty(&g).unwrap_or_default()) {
+            eprintln!("error: cannot write {j}: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    if let Err(e) = std::fs::write(out, n8n2py::repograph::repo_page(&g)) {
+        eprintln!("error: cannot write {out}: {e}");
+        return ExitCode::from(1);
+    }
+    let c = &g["counts"];
+    println!("{} functions in {} Python files -> {out}{}", c["functions"], c["files"], if g["truncated"] == true { " (limit reached)" } else { "" });
     ExitCode::SUCCESS
 }
 

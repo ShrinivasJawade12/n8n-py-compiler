@@ -58,7 +58,7 @@ fn logical_lines(src: &str) -> Vec<Line> {
                 if c == q {
                     if !triple {
                         in_str = None;
-                    } else if i + 2 < chars.len() + 0 && chars.get(i + 1) == Some(&q) && chars.get(i + 2) == Some(&q) {
+                    } else if chars.get(i + 1) == Some(&q) && chars.get(i + 2) == Some(&q) {
                         buf.push(q);
                         buf.push(q);
                         i += 2;

@@ -405,6 +405,21 @@ impl Server {
                         .into(),
                 )],
             },
+            // Code graph of a local folder (the UI's "Code graph" box). Only this machine can ask:
+            // the server listens on 127.0.0.1 and checks the Host header.
+            ("GET", "/repo") => match req.query.get("path").map(|p| crate::repograph::repo_graph(std::path::Path::new(p))) {
+                Some(Ok(g)) => Response {
+                    status: 200,
+                    ctype: "text/html; charset=utf-8",
+                    body: crate::repograph::repo_page(&g).into_bytes(),
+                    extra: vec![(
+                        "Content-Security-Policy".into(),
+                        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'".into(),
+                    )],
+                },
+                Some(Err(e)) => Response::error(400, &e.to_string()),
+                None => Response::error(400, "add ?path=<folder>"),
+            },
             ("GET", "/api/health") => Response::json(200, &json!({"ok": true, "version": crate::VERSION})),
             ("POST", "/api/analyze") => match body_str() {
                 Ok(s) => Response::json(200, &analyze(&s)),
